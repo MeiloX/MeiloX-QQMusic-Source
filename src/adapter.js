@@ -485,7 +485,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const denied = requireAuth(context); if (denied) return denied;
     const state = Object.assign(page(params), { stage: operation });
     const login = account(context);
-    if (operation === 'library.likedTracks') return profile(Object.assign(state, { stage: 'liked-profile' }), context);
+    if (operation === 'library.likedTracks') return profile(Object.assign(state, { stage: 'liked-profile', metadataOnly: params.metadataOnly === true }), context);
     if (operation === 'library.createdPlaylists') return beginOwnerProof(Object.assign(state, { ownerPurpose: 'library' }), context);
     if (operation === 'library.savedPlaylists' || operation === 'library.savedAlbums') return cgi('/fav/fcgi-bin/fcg_get_profile_order_asset.fcg', { ct: 20, cid: 205360956, userid: login.uin, reqtype: operation === 'library.savedPlaylists' ? 3 : 2, sin: state.offset, ein: state.offset + state.limit - (operation === 'library.savedAlbums' ? 1 : 0) }, state, context);
     return request('library', 'music.concern.RelationList', 'GetFollowSingerList', { From: state.offset, Size: state.limit, HostUin: '' }, state, context, false);
@@ -743,8 +743,29 @@ import { sha1 } from '@noble/hashes/legacy.js';
       if (state.stage === 'account') return finish({ accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) }, state);
       if (!Array.isArray(data.mymusic)) return failure('INVALID_RESPONSE');
       const favorite = data.mymusic.find(function (value) { return value && Number(value.type) === 1; });
-      if (!favorite || !/^\d{1,16}$/.test(String(favorite.id || ''))) return failure('INVALID_RESPONSE');
-      return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(favorite.id), song_begin: state.offset, song_num: state.limit, ctx: 1 }, Object.assign(state, { stage: 'liked-tracks' }), context, false);
+      const favoriteId = positiveId(favorite && favorite.id);
+      if (!favoriteId) return failure('INVALID_RESPONSE');
+      if (state.metadataOnly) {
+        return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+          disstid: Number(favoriteId), userinfo: 1, tag: 1, orderlist: 1, song_begin: 0, song_num: 1, onlysonglist: 0, enc_host_uin: '', ctx: 1
+        }, Object.assign(state, { stage: 'liked-metadata', playlistId: favoriteId, creatorName: text(data.creator.nick), favoriteTitle: text(favorite.title) }), context, false);
+      }
+      return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(favoriteId), song_begin: state.offset, song_num: state.limit, ctx: 1 }, Object.assign(state, { stage: 'liked-tracks' }), context, false);
+    }
+    if (state.stage === 'liked-metadata') {
+      if (Number(data.code)) return failure('UNAVAILABLE');
+      const info = object(data.dirinfo) ? data.dirinfo : null;
+      const result = info ? playlist(Object.assign({}, info, {
+        title: text(info.title).trim() || text(info.dissname).trim() || text(info.diss_name).trim() ||
+          text(info.dirName).trim() || text(info.name).trim() || state.favoriteTitle.trim(),
+      })) : null;
+      if (!result || result.playlistId !== state.playlistId) return failure('INVALID_RESPONSE');
+      if (!result.creatorName && state.creatorName) result.creatorName = state.creatorName;
+      if (result.trackCount === undefined) {
+        const total = statusCode(data.total_song_num);
+        if (total !== null && total >= 0) result.trackCount = total;
+      }
+      return finish(result, state);
     }
     if (state.stage === 'liked-tracks') {
       if (Number(data.code)) return failure('UNAVAILABLE');

@@ -108,7 +108,8 @@ npm run test:public
 
 Ordinary playlist IDs are global QQ `tid` values; charts use read-only `chart:<id>`.
 Account-local directory IDs are read from an ownership-checked response. Liked
-tracks use the profile's favorites playlist ID for reading and directory 201 for
+tracks use the profile's favorites playlist ID for reading (including
+`metadataOnly: true` for favorites playlist identity) and directory 201 for
 the website's favorite action. Pagination keeps server cursors separate from
 visible rows when system directories are filtered. Authenticated search uses the
 website Desktop contract. Its anonymous Lite fallback shares the same four-request

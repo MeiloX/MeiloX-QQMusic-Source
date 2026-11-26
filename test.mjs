@@ -401,6 +401,17 @@ function privateResponse(request, state) {
   requestsFor.push({ request, state });
   const envelope = data => ({ code: 0, [state.key]: { code: 0, data } });
   if (state.stage === 'account' || state.stage === 'liked-profile' || state.stage === 'owner-profile') return profile;
+  if (state.stage === 'liked-metadata') {
+    const param = requestPayload(request).playlist.param;
+    assert.equal(param.disstid, 99887766);
+    assert.equal(param.song_begin, 0);
+    assert.equal(param.song_num, 1);
+    assert.equal(param.onlysonglist, 0);
+    return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo: {
+      id: 99887766, dirid: 201, title: '我喜欢', owndir: 1, host_uin: '123456',
+      encrypt_uin: OWNER_ENCRYPTED_UIN, desc: '', picurl: 'https://p.qpic.cn/favorite', songnum: 3, show: 1,
+    }, songlist: [], total_song_num: 3 } } };
+  }
   if (state.stage === 'liked-tracks') {
     assert.equal(requestPayload(request).playlist.param.disstid, 99887766);
     return publicFixtures.playlist;
@@ -443,6 +454,33 @@ for (const [config, expectedUin] of [
   assert.equal(query.get('ct'), '20');
 }
 assert.equal(personal.call('library.likedTracks', { offset: 0, limit: 3 }).items[0].type, 'track');
+const likedMetadata = personal.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true, metadataLimit: 1 });
+assert.deepEqual(likedMetadata, {
+  playlistId: '99887766',
+  title: '我喜欢',
+  artworkUrl: 'https://p.qpic.cn/favorite',
+  creatorName: 'Fixture account',
+  description: '',
+  trackCount: 3,
+});
+assert.equal(likedMetadata.editableActions, undefined);
+const mismatchedLikedMetadata = create(session, null, 2, (request, state) =>
+  state.stage === 'liked-metadata' ? publicFixtures.playlist : privateResponse(request, state));
+assert.deepEqual(mismatchedLikedMetadata.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true, metadataLimit: 1 }),
+  { error: 'INVALID_RESPONSE' });
+const fallbackLikedMetadata = create(session, null, 2, (request, state) => {
+  if (state.stage === 'liked-profile') return { ...profile, data: { ...profile.data, mymusic: [{ type: 1, id: '99887766', title: '我喜欢', num0: 5 }] } };
+  if (state.stage === 'liked-metadata') return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo: { id: 99887766, dirid: 201, title: '   ', picurl: '' }, total_song_num: 5 } } };
+  return privateResponse(request, state);
+});
+assert.deepEqual(fallbackLikedMetadata.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true }), {
+  playlistId: '99887766',
+  title: '我喜欢',
+  artworkUrl: '',
+  creatorName: 'Fixture account',
+  description: '',
+  trackCount: 5,
+});
 const created = personal.call('library.createdPlaylists', { offset: 0, limit: 2 });
 assert.equal(created.items.length, 2);
 assert.equal(created.items[0].playlist.playlistId, OWN_PLAYLIST_ID);
