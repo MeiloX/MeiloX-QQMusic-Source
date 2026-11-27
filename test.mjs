@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes, createDecipheriv, createHash } from 'node:crypto';
 import { PUBLIC_AG1 } from './src/protocol-constants.js';
 import { signBody, encryptBody, decodeHostResponse, encodeRequest, utf8Bytes, utf8Text, base64, unbase64 } from './src/transport.js';
+import { encodeAndroidRequest } from './src/android-transport.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(root, 'index.js'), 'utf8');
@@ -35,15 +36,15 @@ function hostResponse(request, fixture) {
   for (let index = 0; index < bytes.length; index++) bytes[index] ^= PUBLIC_AG1.responseMask[index % PUBLIC_AG1.responseMask.length];
   return { status: 200, body: '', bodyBase64: bytes.toString('base64') };
 }
-function pluginContext(apiVersion, config, storage) {
-  return { apiVersion, config, storage, secureRandomBase64: randomBytes(256).toString('base64') };
+function pluginContext(apiVersion, config, storage, device) {
+  return { apiVersion, config, storage, device, secureRandomBase64: randomBytes(256).toString('base64') };
 }
 
-function create(config = {}, playback = null, apiVersion = 1, respond = null) {
+function create(config = {}, playback = null, apiVersion = 1, respond = null, initialStorage = {}, device) {
   const isolated = vm.createContext({});
   vm.runInContext(source, isolated, { timeout: 1000 });
   const requests = [];
-  let storage = {};
+  let storage = structuredClone(initialStorage);
   return {
     requests,
     storageSnapshot() { return structuredClone(storage); },
@@ -55,7 +56,7 @@ function create(config = {}, playback = null, apiVersion = 1, respond = null) {
     call(operation, params) {
       isolated.operation = operation;
       isolated.params = params;
-      isolated.context = pluginContext(apiVersion, config, storage);
+      isolated.context = pluginContext(apiVersion, config, storage, device);
       let result = JSON.parse(vm.runInContext('JSON.stringify(sourcePlugin[operation](params, context))', isolated, { timeout: 1000 }));
       for (let hop = 0; result && result.request; hop++) {
         assert.ok(hop < 4);
@@ -65,7 +66,7 @@ function create(config = {}, playback = null, apiVersion = 1, respond = null) {
         const fixture = respond ? respond(result.request, result.state) : stage === 'search' ? fixtures.search : stage === 'lyrics' ? fixtures.lyrics : stage === 'playback' ? playback : fixtures.detail;
         assert.ok(fixture, `Unexpected stage: ${stage}`);
         isolated.response = hostResponse(result.request, fixture);
-        isolated.context = pluginContext(apiVersion, config, storage);
+        isolated.context = pluginContext(apiVersion, config, storage, device);
         isolated.state = result.state;
         result = JSON.parse(vm.runInContext('JSON.stringify(sourcePlugin.onResponse(operation, response, state, context))', isolated, { timeout: 1000 }));
       }
@@ -83,18 +84,36 @@ assert.equal(search.items[0].artists[0], '周杰伦');
 assert.equal(search.items[0].durationMs, 269000);
 assert.notEqual(search.items[0].title, search.items[1].title);
 assert.equal(anonymous.call('catalog.track', { trackId }).trackId, trackId);
+const artistWithPhoto = { name: 'Selena Gomez', mid: '0046fVNz3ruk2r' };
+const albumWithPhoto = { title: 'Nine Track Mind', mid: '004Ws4fG3pT6eA', pmid: '004Ws4fG3pT6eA_4' };
+for (const [album, singer, expectedPhoto] of [
+  [albumWithPhoto, [artistWithPhoto], 'T002R300x300M000004Ws4fG3pT6eA_4.jpg'],
+  [{ ...albumWithPhoto, pmid: '../invalid' }, [artistWithPhoto], 'T002R300x300M000004Ws4fG3pT6eA.jpg'],
+  [{ id: 0, mid: '', pmid: '' }, [null, { name: 'Artist with no picture', mid: 'invalid_mid' }, artistWithPhoto], 'T001R300x300M0000046fVNz3ruk2r.jpg'],
+  [{}, [{ name: 'Artist with no picture' }], ''],
+]) {
+  const song = { ...fixtures.detail.detail.data.track_info, album, singer };
+  const fixture = { code: 0, detail: { code: 0, data: { track_info: song } } };
+  const projected = create({}, null, 2, () => fixture).call('catalog.track', { trackId });
+  assert.equal(projected.artworkUrl, expectedPhoto ? 'https://y.gtimg.cn/music/photo_new/' + expectedPhoto : '');
+  assert.deepEqual(projected.album, album.mid ? { title: album.title, albumId: album.mid } : { title: '' });
+}
 const lyric = anonymous.call('lyrics.get', { trackId });
 assert.match(lyric.text, /\[ti:晴天\]/);
 assert.match(lyric.text, /\[ar:周杰伦\]/);
 assert.deepEqual(anonymous.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'AUTH_REQUIRED' });
 assert.ok(anonymous.requests.every(request => !request.headers.Cookie));
 
-function playback(data, config = session) {
-  return create(config, { code: 0, playback: { code: 0, data } });
+function playback(data, config = session, detail = fixtures.detail) {
+  return create(config, null, 1, (_request, state) => {
+    if (state.key === 'track') return { code: 0, track: { code: 0, data: { tracks: [{ ...detail.detail.data.track_info, type: 1 }] } } };
+    return state.stage === 'playback' ? { code: 0, playback: { code: 0, data } } : detail;
+  });
 }
-const file = `M500${fixtures.detail.detail.data.track_info.file.media_mid}.mp3`;
+const mediaMid = fixtures.detail.detail.data.track_info.file.media_mid;
+const file = `M500${mediaMid}.mp3`;
 const permitted = playback({ expiration: 3600, midurlinfo: [{ songmid: trackId, filename: file, purl: file + '?fixture=1' }] });
-const audio = permitted.call('playback.resolve', { trackId, quality: 'hires' });
+const audio = permitted.call('playback.resolve', { trackId, quality: 'standard' });
 assert.equal(audio.quality, 'standard');
 assert.equal(audio.mimeType, 'audio/mpeg');
 assert.equal(audio.cachePolicy, 'NO_STORE');
@@ -110,6 +129,54 @@ assert.equal(payload.comm.g_tk, payload.comm.g_tk_new_20200303);
 assert.equal(payload.comm.g_tk, 510355573);
 assert.ok(!Object.hasOwn(payload.comm, 'authst'));
 assert.ok(!Object.hasOwn(payload.playback.param, 'filename'));
+
+const qualityDetail = structuredClone(fixtures.detail);
+Object.assign(qualityDetail.detail.data.track_info.file, { size_320mp3: 10792943, size_flac: 55397039, size_hires: 76275365 });
+for (const [quality, filename, mimeType, size] of [
+  ['exhigh', `M800${mediaMid}.mp3`, 'audio/mpeg', 10792943],
+  ['lossless', `F000${mediaMid}.flac`, 'audio/flac', 55397039],
+  ['hires', `RS01${mediaMid}.flac`, 'audio/flac', 76275365],
+]) {
+  const selected = playback({ midurlinfo: [{ songmid: trackId, filename, purl: filename }] }, session, qualityDetail);
+  const resource = selected.call('playback.resolve', { trackId, quality });
+  assert.equal(resource.quality, quality);
+  assert.equal(resource.mimeType, mimeType);
+  assert.equal(resource.contentLength, size);
+  const request = requestPayload(selected.requests.at(-1)).playback;
+  assert.equal(request.module, 'music.vkey.GetVkey');
+  assert.equal(request.method, 'UrlGetVkey');
+  assert.deepEqual(request.param.filename, [filename]);
+  assert.deepEqual(request.param.songmid, [trackId]);
+  assert.deepEqual(request.param.songtype, [0]);
+  const metadata = requestPayload(selected.requests[0]);
+  assert.equal(metadata.comm.ct, 11);
+  assert.equal(metadata.track.method, 'CgiGetTrackInfo');
+  assert.ok(!selected.requests[0].headers.Cookie);
+  assert.equal(selected.requests[1].headers.Cookie, session.cookie);
+}
+assert.deepEqual(playback({}, session, qualityDetail).call('playback.qualities', { trackId }), ['standard', 'exhigh', 'lossless', 'hires']);
+assert.deepEqual(playback({}).call('playback.qualities', { trackId }), ['standard']);
+assert.deepEqual(anonymous.call('playback.qualities', { trackId }), { error: 'AUTH_REQUIRED' });
+const missingHires = playback({});
+assert.deepEqual(missingHires.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'UNAVAILABLE' });
+assert.equal(missingHires.requests.length, 1);
+const unsupportedQuality = playback({});
+assert.deepEqual(unsupportedQuality.call('playback.resolve', { trackId, quality: 'dolby' }), { error: 'UNAVAILABLE' });
+assert.equal(unsupportedQuality.requests.length, 0);
+const lower = playback({ midurlinfo: [{ songmid: trackId, filename: file, purl: file }] }, session, qualityDetail);
+assert.deepEqual(lower.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'UNAVAILABLE' });
+const hiresFile = `RS01${mediaMid}.flac`;
+const fallbackMetadata = create(session, null, 1, (_request, state) => {
+  if (state.key === 'track') return { code: 0, track: { code: 0, data: { tracks: [{ mid: 'anotherTrack' }] } } };
+  if (state.key === 'playback') return { code: 0, playback: { code: 0, data: { midurlinfo: [{ songmid: trackId, filename: hiresFile, purl: hiresFile }] } } };
+  return fixtures.detail;
+});
+assert.equal(fallbackMetadata.call('playback.resolve', { trackId, quality: 'hires' }).quality, 'hires');
+assert.equal(fallbackMetadata.requests.length, 3);
+for (const row of [{ is_trial: 1 }, { isTry: true }, { ekey: 'synthetic' }, { result: 104003 }, { purl: '' }]) {
+  const rejected = playback({ midurlinfo: [{ songmid: trackId, filename: hiresFile, purl: hiresFile, ...row }] }, session, qualityDetail);
+  assert.deepEqual(rejected.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'UNAVAILABLE' });
+}
 
 for (const host of ['ws6.stream.qqmusic.qq.com', 'sjy6.stream.qqmusic.qq.com', 'regional-01.stream.qqmusic.qq.com', 'edge.region.stream.qqmusic.qq.com']) {
   for (const hostData of [{ sip: ['http://' + host + '/'] }, { thirdip: ['https://' + host + '/'] }]) {
@@ -142,6 +209,8 @@ const expired = create(session, { code: 0, playback: { code: 1000 } });
 assert.deepEqual(expired.call('playback.resolve', { trackId }), { error: 'AUTH_EXPIRED' });
 const trial = playback({ midurlinfo: [{ songmid: trackId, filename: 'RS02trial.mp3', purl: 'RS02trial.mp3' }] });
 assert.deepEqual(trial.call('playback.resolve', { trackId }), { error: 'UNAVAILABLE' });
+const oggTrial = playback({ midurlinfo: [{ songmid: trackId, filename: 'O802trial.ogg', purl: 'O802trial.ogg' }] });
+assert.deepEqual(oggTrial.call('playback.resolve', { trackId }), { error: 'UNAVAILABLE' });
 const disguisedTrial = playback({ midurlinfo: [{ songmid: trackId, filename: file, purl: '%52%5302trial.mp3' }] });
 assert.deepEqual(disguisedTrial.call('playback.resolve', { trackId }), { error: 'UNAVAILABLE' });
 const mismatchedFile = playback({ midurlinfo: [{ songmid: trackId, filename: file, purl: 'M800another-file.mp3' }] });
@@ -198,6 +267,64 @@ assert.deepEqual(injected.call('playback.resolve', { trackId }), { error: 'INVAL
 assert.equal(injected.requests.length, 0);
 assert.deepEqual(manifest.permissions.network, ['*.qq.com', '*.gtimg.com', '*.gtimg.cn', '*.cdn-go.cn', '*.qpic.cn', '*.idqqimg.cn', '*.stream.qqmusic.qq.com']);
 assert.ok(manifest.config.every(field => !field.required));
+
+const nativePlaybackSession = { musicId: '123456789012345678', musicKey: 'fixture-native-playback-key', loginType: 6 };
+const nativePlaybackStorage = { manualCookieTag: createHash('sha1').update('').digest('hex'), appSession: JSON.stringify(nativePlaybackSession) };
+const nativePlaybackDevice = { installationId: '0'.repeat(32), osVersion: '16', model: 'Fixture Model' };
+const nativeRow = { songmid: trackId, filename: file, purl: file + '?fixture=1', result: 0 };
+const exactMusicIdRequest = encodeAndroidRequest('music.login.LoginServer', 'Login', { musicid: nativePlaybackSession.musicId }, nativePlaybackDevice);
+assert.ok(exactMusicIdRequest.body.includes('"musicid":123456789012345678}'));
+function nativePlayback(vkey = { midurlinfo: [nativeRow] }, dispatch = { sip: ['https://native.stream.qqmusic.qq.com/'] }) {
+  return create({}, null, 2, (request, state) => {
+    const { req_0, comm } = requestPayload(request);
+    assert.equal(request.url, 'https://u.y.qq.com/cgi-bin/musicu.fcg');
+    assert.ok(!request.headers.Cookie && !request.responseEncoding);
+    assert.equal(comm.OpenUDID, nativePlaybackDevice.installationId);
+    assert.equal(comm.phonetype, nativePlaybackDevice.model);
+    if (state.androidPending || req_0.method === 'GetCdnDispatch') assert.ok(!comm.authst && !comm.qq);
+    else {
+      assert.equal(comm.authst, nativePlaybackSession.musicKey);
+      assert.equal(comm.qq, nativePlaybackSession.musicId);
+      assert.equal(comm.tmeLoginType, '6');
+      assert.equal(comm.uid, '1234567890');
+      assert.equal(comm.sid, 'fixtureSid');
+    }
+    let data;
+    switch (req_0.method) {
+      case 'GetSession': data = { session: { uid: 1234567890, sid: 'fixtureSid' } }; break;
+      case 'CgiGetTrackInfo': data = { tracks: [{ ...qualityDetail.detail.data.track_info, type: 1 }] }; break;
+      case 'UrlGetVkey': data = vkey; break;
+      case 'GetCdnDispatch': data = dispatch; break;
+    }
+    return { code: 0, req_0: { code: 0, data } };
+  }, nativePlaybackStorage, nativePlaybackDevice);
+}
+const appPlayback = nativePlayback();
+const appStandard = appPlayback.call('playback.resolve', { trackId, quality: 'standard' });
+assert.equal(appStandard.quality, 'standard');
+assert.equal(appStandard.uri, 'https://native.stream.qqmusic.qq.com/' + nativeRow.purl);
+assert.equal(appStandard.cachePolicy, 'NO_STORE');
+assert.ok(!JSON.stringify(appStandard).includes(nativePlaybackSession.musicKey));
+assert.deepEqual(appPlayback.requests.map(request => requestPayload(request).req_0.method), ['GetSession', 'CgiGetTrackInfo', 'UrlGetVkey', 'GetCdnDispatch']);
+const nativeVkey = requestPayload(appPlayback.requests[2]).req_0;
+assert.equal(nativeVkey.module, 'music.vkey.GetVkey');
+assert.equal(nativeVkey.param.uin, nativePlaybackSession.musicId);
+assert.equal(nativeVkey.param.ctx, 0);
+assert.deepEqual(nativeVkey.param.filename, [file]);
+assert.deepEqual(nativeVkey.param.songtype, [1]);
+assert.deepEqual(appPlayback.call('playback.qualities', { trackId }), ['standard', 'exhigh', 'lossless', 'hires']);
+assert.equal(requestPayload(appPlayback.requests[4]).req_0.method, 'CgiGetTrackInfo');
+appPlayback.advanceClock(24 * 60 * 60 * 1000 + 1);
+assert.deepEqual(appPlayback.call('playback.qualities', { trackId }), ['standard', 'exhigh', 'lossless', 'hires']);
+assert.equal(requestPayload(appPlayback.requests[5]).req_0.method, 'GetSession');
+for (const row of [{ result: 104003, purl: '' }, { ekey: 'unexpectedEncryptedMarker' }]) {
+  const rejected = nativePlayback({ midurlinfo: [{ ...nativeRow, ...row }] });
+  assert.deepEqual(rejected.call('playback.resolve', { trackId }), { error: 'UNAVAILABLE' });
+  assert.equal(rejected.requests.length, 3);
+}
+const foreignAppAudio = nativePlayback({ midurlinfo: [{ ...nativeRow, purl: 'https://foreign.example/' + file }] });
+assert.deepEqual(foreignAppAudio.call('playback.resolve', { trackId }), { error: 'UNSUPPORTED' });
+assert.equal(foreignAppAudio.requests.length, 3);
 
 // API2 exercises captured public metadata and synthetic private-account responses.
 // This runner never makes network calls or writes to a QQ account.
@@ -275,6 +402,18 @@ assert.equal(newAlbums.nextCursor, '3');
 const discover = catalog.call('feed.discover', { offset: 0, limit: 3 });
 assert.deepEqual(discover.sections.map(section => section.id), ['category']);
 assert.equal(discover.categories[0].id, '3317');
+const newAlbumRows = publicFixtures.feed.albums.data.albums;
+const pagedNewAlbums = create({}, null, 2, (request, state) => {
+  const { start, sin, num } = requestPayload(request).albums.param;
+  assert.equal(start, state.offset);
+  assert.equal(sin, 0);
+  return { code: 0, albums: { code: 0, data: { total: newAlbumRows.length, albums: newAlbumRows.slice(start, start + num) } } };
+});
+const firstNewAlbums = pagedNewAlbums.call('feed.discover', { categoryId: 'albums', limit: 2 });
+const lastNewAlbums = pagedNewAlbums.call('feed.discover', { categoryId: 'albums', limit: 2, cursor: firstNewAlbums.nextCursor });
+assert.equal(firstNewAlbums.nextCursor, '2');
+assert.equal(lastNewAlbums.hasMore, false);
+assert.deepEqual([firstNewAlbums, lastNewAlbums].flatMap(page => page.sections[0].items.map(row => row.album.albumId)), newAlbumRows.map(row => row.mid));
 const chart = catalog.call('feed.discover', { categoryId: 'charts', offset: 0, limit: 3 }).sections[0].items[0].playlist;
 assert.equal(chart.playlistId, 'chart:62');
 assert.equal(catalog.call('playlist.get', { playlistId: chart.playlistId }).playlistId, chart.playlistId);
@@ -442,6 +581,12 @@ assert.equal(profileRequest.searchParams.get('g_tk'), '510355573');
 for (const [config, expectedUin] of [
   [{ cookie: 'uin=o000123456; qqmusic_key=fixture%40key' }, '123456'],
   [{ cookie: 'uin=o123456; wxopenid=fixture-openid; wxuin=123456789012345678; qm_keyst=fixture-wechat-key' }, '123456789012345678'],
+  [{ cookie: 'login_type=2; uin=o123456; wxuin=123456789012345678; qqmusic_key=W_X_fixture-key' }, '123456789012345678'],
+  [{ cookie: 'login_type=1; uin=o123456; wxopenid=old-openid; wxuin=123456789012345678; qqmusic_key=fixture-key' }, '123456'],
+  [{ cookie: 'uin=0; wxuin=123456789012345678; qqmusic_key=W_X_fixture-key' }, '123456789012345678'],
+  [{ cookie: 'uin=0; wxuin=123456789012345678; qm_keyst=fixture-wechat-key' }, '123456789012345678'],
+  [{ cookie: 'login_type=2; qqmusic_uin=123456789012345678; qm_keyst=fixture-wechat-key' }, '123456789012345678'],
+  [{ cookie: 'login_type=2; uin=123456789012345678; qqmusic_key=W_X_fixture-key' }, '123456789012345678'],
 ]) {
   const self = create(config, null, 2, () => ({ ...profile, data: { ...profile.data,
     creator: { ...profile.data.creator, uin: expectedUin } } }));
@@ -829,6 +974,38 @@ for (const type of ['track', 'playlist', 'album', 'artist']) for (const authenti
 }
 console.log('QQ small search pages: supported backend size, cross-page offsets and unique complete results passed offline.');
 
+const suggestionParams = { feature: 'discovery', action: 'searchSuggestions', parameters: { query: '  周杰伦&start=1  ' } };
+const suggestions = create(session, null, 2, request => {
+  const url = new URL(request.url);
+  assert.equal(url.origin + url.pathname, 'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg');
+  assert.equal(url.searchParams.get('key'), '周杰伦&start=1');
+  assert.equal(url.searchParams.has('start'), false);
+  assert.equal(request.headers.Cookie, undefined);
+  assert.equal(request.errorResponse, true);
+  return { code: 0, data: {
+    song: { itemlist: [{ mid: trackId, name: '晴天' }, { mid: trackId, name: 'duplicate' }] },
+    singer: { itemlist: [{ mid: '0025NhlN2yWrP4', name: '周杰伦' }, { mid: 'bad/id', name: 'malformed' }] },
+    album: { itemlist: [{ mid: '0024bjiL2aocxT', name: 'A &amp; B' }] },
+    mv: { itemlist: [{ mid: '00061J2t0b0PPW', name: 'unsupported' }] },
+  } };
+});
+assert.deepEqual(suggestions.call('feature.invoke', suggestionParams), { items: [
+  { id: trackId, type: 'track', name: '晴天' },
+  { id: '0025NhlN2yWrP4', type: 'artist', name: '周杰伦' },
+  { id: '0024bjiL2aocxT', type: 'album', name: 'A & B' },
+] });
+assert.deepEqual(suggestions.storageSnapshot(), {});
+assert.ok(manifest.concurrentReadFeatures.discovery.includes('searchSuggestions'));
+const suggestionsFallback = create(session, null, 2, (request, state) => {
+  assert.equal(request.headers.Cookie, undefined);
+  if (state.stage === 'suggestions') return { code: 2001 };
+  assert.equal(requestPayload(request).request.method, 'DoSearchForQQMusicLite');
+  return fixtures.search;
+});
+assert.deepEqual(suggestionsFallback.call('feature.invoke', suggestionParams).items[0], { id: trackId, type: 'track', name: '晴天' });
+assert.equal(suggestionsFallback.requests.length, 2);
+assert.deepEqual(suggestionsFallback.storageSnapshot(), {});
+
 // A desktop failure/empty gate gets one Lite route, within the same host-hop budget.
 for (const desktop of [
   { code: 0, request: { code: 0, data: { body: { song: { list: [] } }, meta: { sum: 0 } } } },
@@ -911,110 +1088,139 @@ for (const options of [{ privacy: true }, { privacy: 'false' }, { type: 'VIDEO' 
 }
 console.log('QQ favorite batch reads and playlist privacy: complete states and unsupported options enforced offline.');
 
-// Web authentication publishes only verified protocol credentials at the final transition.
+// App QR authentication commits issued credentials only after an authenticated own-profile read.
 const loginCall = (client, action, parameters = {}) => client.call('feature.invoke', { feature: 'login', action, parameters });
-const webCookies = { uin: 'o123456', qqmusic_key: 'web-fixture-key' };
-function completeWeb(client, start, cookies = webCookies, effect = null) {
-  return loginCall(client, 'webLogin', { $continuation: {
-    state: start.continuation, token: 'host-owned-token',
-    effect: effect || { ok: true, result: { closed: true, cookies, cookie: 'untrusted=not-used' } }
-  } });
+const qrId = 'fixture-app-qr_1';
+const qrPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0FkAAAAASUVORK5CYII=';
+const approvedQr = { musicId: '123456', token: 'fixture-scan-token', qrcodeId: qrId };
+const issuedSession = { musicId: '123456', musicKey: 'Q_H_fixture-music-key', loginType: 2 };
+const appCookie = 'uin=123456; qqmusic_uin=123456; qqmusic_key=Q_H_fixture-music-key; qm_keyst=Q_H_fixture-music-key';
+const cgiEnvelope = data => ({ code: 0, req_0: { code: 0, data } });
+function appLoginFixture(request, state) {
+  if (state.stage === 'app-login-profile') {
+    assert.equal(request.headers.Cookie, appCookie);
+    assert.equal(new URL(request.url).searchParams.get('userid'), '0');
+    assert.equal(new URL(request.url).searchParams.get('loginUin'), '123456');
+    return profile;
+  }
+  if (request.method === 'GET') return privateResponse(request, state);
+  const payload = requestPayload(request);
+  const method = payload.req_0?.method;
+  if (method === 'GetSession') return cgiEnvelope({ session: { uid: '123456789', sid: 'fixture-android-sid' } });
+  if (method === 'CreateQRCode') {
+    assert.equal(payload.req_0.module, 'music.login.LoginServer');
+    assert.equal(Number(payload.comm.ct), 23);
+    assert.equal(Number(payload.comm.cv), 0);
+    assert.equal(payload.req_0.param.tmeAppID, 'qqmusic');
+    return cgiEnvelope({ qrcodeID: qrId, qrcode: 'data:image/png;base64,' + qrPng });
+  }
+  if (method === 'Login') {
+    assert.equal(payload.req_0.module, 'music.login.LoginServer');
+    assert.deepEqual(payload.req_0.param, { musicid: 123456, qrCodeID: qrId, token: approvedQr.token });
+    assert.equal(Number(payload.comm.tmeLoginType), 6);
+    assert.equal(payload.comm.authst, undefined);
+    return cgiEnvelope({ musicid: 123456, str_musicid: '123456', musickey: issuedSession.musicKey, loginType: 2 });
+  }
+  return privateResponse(request, state);
 }
-const webConfig = { ...session };
-const web = create(webConfig, null, 2, (request, state) => state.stage === 'web-login-profile' || state.stage === 'account' ? profile : fixtures.detail);
-assert.deepEqual(loginCall(web, 'sessionState'), { authenticated: true, kind: 'web' });
-const start = loginCall(web, 'webLogin', { url: 'https://untrusted.example/' });
-assert.equal(start.hostEffect.type, 'web.auth');
-const page = start.hostEffect.parameters;
-const oauth = new URL(page.url);
-assert.equal(oauth.origin, 'https://graph.qq.com');
-assert.equal(oauth.pathname, '/oauth2.0/show');
-assert.equal(oauth.searchParams.get('which'), 'Login');
-assert.equal(oauth.searchParams.get('client_id'), '100497308');
-assert.equal(oauth.searchParams.get('force_qr'), '1');
-assert.equal(oauth.searchParams.get('style'), '40');
-assert.equal(new URL(oauth.searchParams.get('redirect_uri')).origin, 'https://y.qq.com');
-assert.deepEqual(page.cookieHosts, ['y.qq.com', 'i2.y.qq.com', 'graph.qq.com', 'connect.qq.com', 'xui.ptlogin2.qq.com', 'ssl.ptlogin2.qq.com', 'ui.ptlogin2.qq.com', 'ssl.ptlogin2.graph.qq.com', 'ptlogin2.qq.com']);
-assert.ok(page.cookieNames.length <= 32 && page.cookieNames.includes('qqmusic_key') && page.cookieNames.includes('uin'));
-assert.ok(page.cookieNames.every(name => !name.startsWith('pt_')));
-assert.ok(page.allowedHosts.every(host => manifest.permissions.network.includes(host)));
-assert.deepEqual(page.allowedHosts, ['*.qq.com', '*.gtimg.com', '*.cdn-go.cn', '*.qpic.cn', '*.idqqimg.cn']);
-assert.ok(['connect.qq.com', 'jsapi.qq.com', 'open.mobile.qq.com'].every(host =>
-  page.allowedHosts.some(grant => grant === host || grant.startsWith('*.') && host.endsWith(grant.slice(1)))));
-assert.ok(page.cookieHosts.every(host => page.allowedHosts.some(grant =>
-  grant === host || grant.startsWith('*.') && host.endsWith(grant.slice(1)))));
-assert.deepEqual(web.storageSnapshot(), {});
-const signedIn = completeWeb(web, start, { ...webCookies, unrelated_cookie: 'must-not-be-exported' });
-assert.deepEqual(signedIn, { authenticated: true, accountId: 'enc:' + OWNER_ENCRYPTED_UIN, displayName: 'Fixture account', avatarUrl: 'https://q.qlogo.cn/fixture' });
-assert.equal(web.requests.length, 1);
-assert.equal(new URL(web.requests[0].url).searchParams.get('userid'), '0');
-assert.equal(web.requests[0].headers.Cookie, 'uin=o123456; qqmusic_key=web-fixture-key');
-assert.deepEqual(Object.keys(web.storageSnapshot()).sort(), ['cookie', 'guid', 'manualCookieTag']);
-assert.equal(web.storageSnapshot().cookie, 'uin=o123456; qqmusic_key=web-fixture-key');
-assert.match(web.storageSnapshot().manualCookieTag, /^[a-f0-9]{40}$/);
-assert.equal(web.call('catalog.track', { trackId }).trackId, trackId);
-assert.equal(web.storageSnapshot().cookie, 'uin=o123456; qqmusic_key=web-fixture-key');
-assert.deepEqual(web.call('account.get', {}), { accountId: 'enc:' + OWNER_ENCRYPTED_UIN, displayName: 'Fixture account', avatarUrl: 'https://q.qlogo.cn/fixture' });
-assert.equal(loginCall(web, 'logout'), true);
-assert.deepEqual(loginCall(web, 'sessionState'), { authenticated: false, kind: null });
-assert.equal(web.call('account.get', {}), null);
-assert.deepEqual(web.call('playback.resolve', { trackId }), { error: 'AUTH_REQUIRED' });
-webConfig.cookie = 'uin=o123456; qqmusic_key=renewed-manual-key';
-assert.deepEqual(loginCall(web, 'sessionState'), { authenticated: true, kind: 'web' });
-web.call('account.get', {});
-assert.equal(web.requests.at(-1).headers.Cookie, webConfig.cookie);
+function completeApp(client, start, effect = { ok: true, result: approvedQr }) {
+  return loginCall(client, 'appQrLogin', { $continuation: { state: start.continuation, token: 'host-owned-token', effect } });
+}
+const manualConfig = { ...session };
+const appLogin = create(manualConfig, null, 2, appLoginFixture);
+assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'web' });
+assert.deepEqual(loginCall(appLogin, 'webLogin'), { error: 'UNSUPPORTED' });
+assert.deepEqual(loginCall(appLogin, 'wechatWebLogin'), { error: 'UNSUPPORTED' });
+const appStart = loginCall(appLogin, 'appQrLogin', { url: 'https://untrusted.example/' });
+assert.deepEqual(appStart.hostEffect, { type: 'sdk.call', parameters: {
+  name: 'qqmusic.qrLogin', arguments: { qrcodeId: qrId, imageBase64: qrPng },
+} });
+assert.deepEqual(appLogin.storageSnapshot(), {});
+assert.ok(appLogin.requests.every(request => !request.headers.Cookie));
+assert.deepEqual(completeApp(appLogin, appStart), { authenticated: true, accountId: 'enc:' + OWNER_ENCRYPTED_UIN,
+  displayName: 'Fixture account', avatarUrl: 'https://q.qlogo.cn/fixture' });
+assert.deepEqual(JSON.parse(appLogin.storageSnapshot().appSession), issuedSession);
+assert.equal(appLogin.storageSnapshot().cookie, '');
+assert.match(appLogin.storageSnapshot().manualCookieTag, /^[a-f0-9]{40}$/);
+assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'mobile' });
+assert.equal(appLogin.call('account.get', {}).accountId, 'enc:' + OWNER_ENCRYPTED_UIN);
+assert.equal(appLogin.requests.at(-1).headers.Cookie, appCookie);
+assert.equal(appLogin.call('library.likedTracks', { offset: 0, limit: 3 }).items.length, 3);
+assert.ok(appLogin.requests.slice(-2).every(request => request.headers.Cookie === appCookie));
+assert.equal(loginCall(appLogin, 'logout'), true);
+assert.ok(!Object.hasOwn(appLogin.storageSnapshot(), 'appSession'));
+assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: false, kind: null });
+assert.equal(appLogin.call('account.get', {}), null);
+manualConfig.cookie = 'uin=o123456; qqmusic_key=renewed-manual-key';
+assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'web' });
+assert.equal(appLogin.call('account.get', {}).accountId, 'enc:' + OWNER_ENCRYPTED_UIN);
+assert.equal(appLogin.requests.at(-1).headers.Cookie, manualConfig.cookie);
 
-for (const [cookies, expected] of [
-  [{}, 'AUTH_REQUIRED'], [{ qqmusic_key: 'key-only' }, 'AUTH_REQUIRED'],
-  [{ ...webCookies, qqmusic_key: 'injected; other=value' }, 'INVALID_RESPONSE'],
-  [{ ...webCookies, qqmusic_key: 'injected\r\nHeader: value' }, 'INVALID_RESPONSE'],
-  [{ ...webCookies, qqmusic_key: 'x'.repeat(8193) }, 'INVALID_RESPONSE'],
-]) {
-  const rejected = create({}, null, 2, () => { throw new Error('Rejected web credentials must not make a request'); });
-  assert.deepEqual(completeWeb(rejected, loginCall(rejected, 'webLogin'), cookies), { error: expected });
-  assert.deepEqual(rejected.storageSnapshot(), {});
+const legacyStorage = { cookie: session.cookie, manualCookieTag: createHash('sha1').update('').digest('hex') };
+const legacy = create({}, null, 2, appLoginFixture, legacyStorage);
+assert.deepEqual(loginCall(legacy, 'sessionState'), { authenticated: true, kind: 'web' });
+const replacementStart = loginCall(legacy, 'appQrLogin');
+const previousRequests = legacy.requests.length;
+assert.deepEqual(completeApp(legacy, replacementStart, { ok: false, code: 'CANCELLED' }), { status: 'cancelled' });
+for (const code of ['NETWORK', 'PLUGIN', 'PERMISSION_DENIED', 'UNSUPPORTED', 'TIMEOUT']) {
+  assert.deepEqual(completeApp(legacy, replacementStart, { ok: false, code }), { error: code });
 }
-for (const response of [{ code: 1000 }, { ...profile, data: { creator: { ...profile.data.creator, uin: '999999' } } }]) {
-  const rejected = create({}, null, 2, () => response);
-  assert.ok(completeWeb(rejected, loginCall(rejected, 'webLogin')).error);
-  assert.deepEqual(rejected.storageSnapshot(), {});
+for (const result of [
+  { ...approvedQr, qrcodeId: 'different-qr' },
+  { ...approvedQr, musicId: '1e6' },
+  { ...approvedQr, token: 'invalid; injected=value' },
+]) assert.deepEqual(completeApp(legacy, replacementStart, { ok: true, result }), { error: 'INVALID_RESPONSE' });
+assert.equal(legacy.requests.length, previousRequests);
+assert.deepEqual(legacy.storageSnapshot(), legacyStorage);
+
+for (const stage of ['app-login-exchange', 'app-login-profile']) {
+  const rejected = create({}, null, 2, (request, state) => {
+    if (state.stage !== stage) return appLoginFixture(request, state);
+    return stage === 'app-login-exchange' ? cgiEnvelope({ musicid: 999999, musickey: 'Q_H_other-account' }) :
+      { ...profile, data: { ...profile.data, creator: { ...profile.data.creator, uin: '999999' } } };
+  }, legacyStorage);
+  assert.deepEqual(completeApp(rejected, loginCall(rejected, 'appQrLogin')), { error: 'INVALID_RESPONSE' });
+  assert.deepEqual(rejected.storageSnapshot(), legacyStorage);
 }
-const cancelledLogin = create({}, null, 2);
-assert.deepEqual(completeWeb(cancelledLogin, loginCall(cancelledLogin, 'webLogin'), {}, { ok: false, code: 'CANCELLED' }), { error: 'CANCELLED' });
-assert.deepEqual(cancelledLogin.storageSnapshot(), {});
-const changingConfig = { ...session }, staleLogin = create(changingConfig, null, 2);
-const staleStart = loginCall(staleLogin, 'webLogin');
-changingConfig.cookie = 'uin=o654321; qqmusic_key=another-account';
-assert.deepEqual(completeWeb(staleLogin, staleStart), { error: 'AUTH_EXPIRED' });
-assert.equal(staleLogin.requests.length, 0);
-const expiredLogin = create({}, null, 2), expiredStart = loginCall(expiredLogin, 'webLogin');
-expiredLogin.advanceClock(30 * 60 * 1000 + 1);
-assert.deepEqual(completeWeb(expiredLogin, expiredStart), { error: 'AUTH_EXPIRED' });
-assert.equal(expiredLogin.requests.length, 0);
-assert.deepEqual(expiredLogin.storageSnapshot(), {});
-const delayedEmptyLogin = create({}, null, 2), delayedEmptyStart = loginCall(delayedEmptyLogin, 'webLogin');
-delayedEmptyLogin.advanceClock(10 * 60 * 1000);
-assert.deepEqual(completeWeb(delayedEmptyLogin, delayedEmptyStart, {}), { error: 'AUTH_REQUIRED' });
-assert.equal(delayedEmptyLogin.requests.length, 0);
-assert.deepEqual(delayedEmptyLogin.storageSnapshot(), {});
-const delayedVerifiedLogin = create({}, null, 2, (_request, state) => {
-  assert.equal(state.stage, 'web-login-profile');
-  return profile;
+const invalidQr = create({}, null, 2, (request, state) =>
+  requestPayload(request).req_0.method === 'CreateQRCode' ?
+    cgiEnvelope({ qrcodeID: qrId, qrcode: 'data:text/html;base64,' + qrPng }) : appLoginFixture(request, state),
+  legacyStorage);
+assert.deepEqual(loginCall(invalidQr, 'appQrLogin'), { error: 'INVALID_RESPONSE' });
+assert.deepEqual(invalidQr.storageSnapshot(), legacyStorage);
+const longMusicId = '1234567890123456789';
+const appWechat = create({}, null, 2, (request, state) => {
+  if (state.stage === 'app-login-profile') {
+    assert.equal(new URL(request.url).searchParams.get('loginUin'), longMusicId);
+    return { ...profile, data: { ...profile.data, creator: { ...profile.data.creator, uin: longMusicId } } };
+  }
+  if (state.stage === 'app-login-exchange' && requestPayload(request).req_0.method === 'Login') {
+    return cgiEnvelope({ str_musicid: longMusicId, musickey: 'W_X_fixture-app-key' });
+  }
+  return appLoginFixture(request, state);
 });
-const delayedVerifiedStart = loginCall(delayedVerifiedLogin, 'webLogin');
-delayedVerifiedLogin.advanceClock(10 * 60 * 1000);
-assert.equal(completeWeb(delayedVerifiedLogin, delayedVerifiedStart).authenticated, true);
-assert.equal(delayedVerifiedLogin.requests.length, 1);
-assert.equal(delayedVerifiedLogin.storageSnapshot().cookie, 'uin=o123456; qqmusic_key=web-fixture-key');
-const unboundedLogin = create({}, null, 2), unboundedStart = loginCall(unboundedLogin, 'webLogin');
-unboundedStart.continuation.expiresAt += 30 * 60 * 1000;
-assert.deepEqual(completeWeb(unboundedLogin, unboundedStart), { error: 'AUTH_EXPIRED' });
-assert.equal(unboundedLogin.requests.length, 0);
-assert.deepEqual(unboundedLogin.storageSnapshot(), {});
-assert.deepEqual(manifest.features.login, ['webLogin', 'sessionState', 'logout']);
-assert.deepEqual(manifest.sessionKeys, ['cookie', 'manualCookieTag']);
+assert.equal(completeApp(appWechat, loginCall(appWechat, 'appQrLogin'), {
+  ok: true, result: { ...approvedQr, musicId: longMusicId },
+}).authenticated, true);
+assert.deepEqual(JSON.parse(appWechat.storageSnapshot().appSession), {
+  musicId: longMusicId, musicKey: 'W_X_fixture-app-key', loginType: 1,
+});
+const changingConfig = { ...session };
+const staleLogin = create(changingConfig, null, 2, appLoginFixture);
+const staleStart = loginCall(staleLogin, 'appQrLogin');
+changingConfig.cookie = 'uin=o654321; qqmusic_key=other-account';
+assert.deepEqual(completeApp(staleLogin, staleStart), { error: 'AUTH_EXPIRED' });
+assert.deepEqual(staleLogin.storageSnapshot(), {});
+const expiredLogin = create({}, null, 2, appLoginFixture);
+const expiredStart = loginCall(expiredLogin, 'appQrLogin');
+expiredLogin.advanceClock(5 * 60 * 1000 + 1);
+assert.deepEqual(completeApp(expiredLogin, expiredStart), { error: 'AUTH_EXPIRED' });
+assert.deepEqual(expiredLogin.storageSnapshot(), {});
+assert.deepEqual(manifest.features.login, ['appQrLogin', 'sessionState', 'logout']);
+assert.deepEqual(manifest.sessionKeys, ['cookie', 'manualCookieTag', 'appSession']);
 assert.deepEqual(manifest.sessionCookieNames.cookie, ['uin', 'p_uin', 'wxuin', 'wxopenid', 'qqmusic_uin', 'qqmusic_key', 'qm_keyst', 'p_skey', 'skey', 'p_lskey', 'lskey', 'login_type', 'qqmusic_guid']);
-assert.deepEqual(manifest.permissions.effects, ['web.auth']);
+assert.deepEqual(manifest.permissions.effects, ['sdk.call']);
+assert.deepEqual(manifest.permissions.nativeSdks, ['qqmusic.qrLogin']);
 assert.deepEqual(manifest.featureRoutes, ['account/login']);
-assert.deepEqual(manifest.concurrentReadFeatures, { login: ['sessionState'] });
-console.log('QQ web authentication: fixed OAuth/cookie scope, verified final commit, protocol-only persistence, logout, manual renewal, cancellation and stale-session rejection passed offline.');
+assert.deepEqual(manifest.concurrentReadFeatures.login, ['sessionState']);
+console.log('QQ app authentication: bounded QR, verified identity, atomic session replacement, legacy cookies and cancellation passed offline.');

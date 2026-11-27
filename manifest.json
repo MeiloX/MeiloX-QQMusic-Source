@@ -3,7 +3,7 @@
   "providerId": "qqmusic",
   "name": "QQ 音乐",
   "author": "MeiloX contributors",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "apiVersion": 2,
   "entry": "index.js",
   "capabilities": [
@@ -11,6 +11,7 @@
     "catalog.track",
     "lyrics.get",
     "playback.resolve",
+    "playback.qualities",
     "feed.home",
     "feed.discover",
     "playlist.get",
@@ -48,8 +49,11 @@
       "*.stream.qqmusic.qq.com"
     ],
     "storage": true,
+    "nativeSdks": [
+      "qqmusic.qrLogin"
+    ],
     "effects": [
-      "web.auth"
+      "sdk.call"
     ]
   },
   "config": [
@@ -66,7 +70,7 @@
       "required": false
     }
   ],
-  "description": "支持 QQ 音乐首页、发现、歌曲/歌单/专辑/歌手搜索及详情。使用应用内网页登录访问本人账号、媒体库和收藏，也可手动填写本人 QQ 音乐网页 Cookie。账号 ID 通常留空。播放以 QQ 音乐当前账号授权为准。",
+  "description": "支持 QQ 音乐首页、发现、歌曲/歌单/专辑/歌手搜索及详情。使用 QQ、微信或 QQ 音乐扫码登录，访问本人账号、媒体库和收藏。播放以 QQ 音乐当前账号授权为准。",
   "searchTypes": [
     "track",
     "playlist",
@@ -79,8 +83,11 @@
     "artist"
   ],
   "features": {
+    "discovery": [
+      "searchSuggestions"
+    ],
     "login": [
-      "webLogin",
+      "appQrLogin",
       "sessionState",
       "logout"
     ]
@@ -90,7 +97,8 @@
   ],
   "sessionKeys": [
     "cookie",
-    "manualCookieTag"
+    "manualCookieTag",
+    "appSession"
   ],
   "sessionCookieNames": {
     "cookie": [
@@ -110,6 +118,9 @@
     ]
   },
   "concurrentReadFeatures": {
+    "discovery": [
+      "searchSuggestions"
+    ],
     "login": [
       "sessionState"
     ]

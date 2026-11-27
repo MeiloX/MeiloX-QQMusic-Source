@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { encodeRequest, decodeHostResponse, utf8Bytes } from './transport.js';
+import { androidSession, encodeAndroidRequest, storedAndroidSession } from './android-transport.js';
 import { sha1 } from '@noble/hashes/legacy.js';
-/* Experimental adapter for QQ Music's public website contract, not its partner OpenAPI. */
+/* QQ Music source adapter for the web and Android client contracts. */
 (function () {
   'use strict';
   const API = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
   const AUDIO_HOST_SUFFIX = '.stream.qqmusic.qq.com';
-  const WEB_LOGIN_TTL_MS = 30 * 60 * 1000;
-  const LOGIN_COOKIE_NAMES = ['uin', 'p_uin', 'wxuin', 'wxopenid', 'qqmusic_uin', 'qqmusic_key', 'qm_keyst', 'p_skey', 'skey', 'p_lskey', 'lskey', 'login_type', 'qqmusic_guid'];
-  const LOGIN_COOKIE_HOSTS = ['y.qq.com', 'i2.y.qq.com', 'graph.qq.com', 'connect.qq.com', 'xui.ptlogin2.qq.com', 'ssl.ptlogin2.qq.com', 'ui.ptlogin2.qq.com', 'ssl.ptlogin2.graph.qq.com', 'ptlogin2.qq.com'];
-  const LOGIN_HOSTS = ['*.qq.com', '*.gtimg.com', '*.cdn-go.cn', '*.qpic.cn', '*.idqqimg.cn'];
-  const LOGIN_URL = 'https://graph.qq.com/oauth2.0/show?which=Login&response_type=code&client_id=100497308&redirect_uri=' +
-    encodeURIComponent('https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=' + encodeURIComponent('https://y.qq.com/')) +
-    '&state=state&display=pc&scope=get_user_info%2Cget_app_friends&force_qr=1&style=40';
+  const APP_LOGIN_TTL_MS = 5 * 60 * 1000;
+  const APP_LOGIN_SDK = 'qqmusic.qrLogin';
   const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
 
   function failure(code) { return { error: code }; }
@@ -22,14 +18,32 @@ import { sha1 } from '@noble/hashes/legacy.js';
   function manualCookieTag(context) {
     return Array.from(sha1(utf8Bytes(manualCookie(context))), function (byte) { return byte.toString(16).padStart(2, '0'); }).join('');
   }
+  function musicId(value) { return typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value); }
+  function musicToken(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 4096 && /^[\x21-\x7e]+$/.test(value) && !value.includes(';');
+  }
+  function appCredential(context) {
+    const storage = context.storage || {};
+    if (typeof storage.appSession !== 'string' || storage.manualCookieTag !== manualCookieTag(context)) return null;
+    let credential;
+    try { credential = JSON.parse(storage.appSession); } catch (_) { return null; }
+    return object(credential) && musicId(credential.musicId) && musicToken(credential.musicKey) &&
+      [1, 2, 6].includes(credential.loginType) ? credential : null;
+  }
   function cookieText(context) {
     const storage = context.storage || {};
-    // A later manual configuration replaces the web session it superseded.
+    const credential = appCredential(context);
+    if (credential) {
+      const id = credential.musicId;
+      const key = credential.musicKey;
+      return 'uin=' + id + '; qqmusic_uin=' + id + '; qqmusic_key=' + key + '; qm_keyst=' + key;
+    }
+    // A later manual configuration replaces the saved session it superseded.
     return typeof storage.cookie === 'string' && storage.manualCookieTag === manualCookieTag(context) ? storage.cookie : manualCookie(context);
   }
   function protocolStorage(context) {
     const result = {};
-    for (const key of ['guid', 'cookie', 'manualCookieTag']) if (typeof (context.storage || {})[key] === 'string') result[key] = context.storage[key];
+    for (const key of ['guid', 'cookie', 'manualCookieTag', 'appSession', 'androidSession']) if (typeof (context.storage || {})[key] === 'string') result[key] = context.storage[key];
     return result;
   }
   function cookieFields(context) {
@@ -62,11 +76,20 @@ import { sha1 } from '@noble/hashes/legacy.js';
   }
   function account(context) {
     const fields = cookieFields(context);
-    const cookieUin = (fields.wxopenid ? fields.wxuin : fields.uin) || fields.p_uin || fields.qqmusic_uin;
-    const raw = decodedCookie(cookieUin || context.config.uin).trim().replace(/^o/, '');
-    const uin = raw.length < 14 ? raw.replace(/^0+(?=\d)/, '') : raw;
+    // The website can retain cookies from both providers after an account switch.
+    const loginType = decodedCookie(fields.login_type);
+    const musicKey = decodedCookie(fields.qqmusic_key || fields.qm_keyst);
+    const wechatKey = musicKey.startsWith('W_X');
+    const identity = function (value) { return ownerUin(decodedCookie(value).trim()); };
+    const uin = identity(fields.uin);
+    const qqUin = uin || identity(fields.p_uin);
+    const wechatUin = identity(fields.wxuin);
+    const musicUin = identity(fields.qqmusic_uin);
+    const wechat = loginType === '2' || (loginType !== '1' &&
+      (wechatKey || Boolean(wechatUin && (fields.wxopenid || !qqUin))));
+    const selectedUin = wechat ? wechatUin || musicUin || (wechatKey ? uin : null) : qqUin || musicUin;
     return {
-      uin: /^\d+$/.test(uin) ? uin : '0',
+      uin: selectedUin || identity(context.config.uin) || '0',
       present: cookieText(context).length > 0,
       hasKey: Boolean(fields.qqmusic_key || fields.qm_keyst || fields.p_lskey || fields.p_skey || fields.skey),
       csrf: hashToken(fields.skey || fields.qqmusic_key),
@@ -106,6 +129,20 @@ import { sha1 } from '@noble/hashes/legacy.js';
     state.key = key;
     return send(body, state, context, lite);
   }
+  function requestAndroid(module, method, param, state, context, credential, commOverrides) {
+    if (state.error) return failure(state.error);
+    state.key = 'req_0';
+    state.ag1 = false;
+    state.guid = state.guid || guid(context);
+    state.protocolStorage = state.protocolStorage || protocolStorage(context);
+    const session = state.androidSession || storedAndroidSession(state.protocolStorage.androidSession, context.device);
+    if (session) {
+      state.androidSession = session;
+      return { request: encodeAndroidRequest(module, method, param, context.device, session, credential, commOverrides), state };
+    }
+    state.androidPending = { module, method, param, credential, commOverrides };
+    return { request: encodeAndroidRequest('music.getSession.session', 'GetSession', { uid: '', vkey: 0, caller: 2 }, context.device), state };
+  }
   function mid(value) { return typeof value === 'string' && /^[A-Za-z0-9]{1,80}$/.test(value); }
   function detail(trackId, stage, context, state) {
     if (!mid(trackId)) return failure('NOT_FOUND');
@@ -119,18 +156,22 @@ import { sha1 } from '@noble/hashes/legacy.js';
     if (!song || !mid(song.mid) || !(song.title || song.name)) return null;
     const album = song.album || {};
     const albumMid = String(album.mid || '');
+    const albumPhotoMid = typeof album.pmid === 'string' && /^[A-Za-z0-9]{14}(?:_\d+)?$/.test(album.pmid) ? album.pmid : '';
+    const singers = Array.isArray(song.singer) ? song.singer.filter(object) : [];
+    const albumArtwork = photo('T002', albumPhotoMid) || (mid(albumMid) ? photo('T002', albumMid) : '');
+    const singerWithPhoto = !albumArtwork && singers.find(function (singer) { return mid(singer.mid) && singer.mid.length === 14; });
     const result = {
       trackId: song.mid,
       title: text(song.title || song.name),
-      artists: (song.singer || []).map(function (singer) { return text(singer.name || singer.title); }).filter(Boolean),
+      artists: singers.map(function (singer) { return text(singer.name || singer.title); }).filter(Boolean),
       album: text(album.title || album.name),
       durationMs: Math.max(0, Number(song.interval) || 0) * 1000,
-      artworkUrl: mid(albumMid) ? 'https://y.gtimg.cn/music/photo_new/T002R300x300M000' + albumMid + '.jpg' : '',
+      artworkUrl: albumArtwork || photo('T001', singerWithPhoto?.mid),
       version: text(song.subtitle),
       explicit: song.explicit === true
     };
     if (Number((context || {}).apiVersion) >= 2) {
-      result.artists = (song.singer || []).map(function (value) { const artist = { name: text(value.name || value.title) }; if (mid(value.mid)) artist.artistId = value.mid; return artist; }).filter(function (value) { return value.name; });
+      result.artists = singers.map(function (value) { const artist = { name: text(value.name || value.title) }; if (mid(value.mid)) artist.artistId = value.mid; return artist; }).filter(function (value) { return value.name; });
       result.album = { title: text(album.title || album.name) };
       if (mid(albumMid)) result.album.albumId = albumMid;
     }
@@ -150,7 +191,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
   }
   function statusError(code, context) {
     if (code === null) return failure('INVALID_RESPONSE');
-    if ([1000, 1004, 101010, 104009, 80030, 80050].indexOf(code) >= 0) return authError(context);
+    if ([1000, 1004, 101010, 104009, 104400, 104401, 80030, 80050].indexOf(code) >= 0) return authError(context);
     return code === 0 ? null : failure(code === 404 ? 'NOT_FOUND' : 'UNAVAILABLE');
   }
   function readResponse(response, key, context, allowEmpty, ag1) {
@@ -172,7 +213,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     return object(entry.data) ? entry.data : failure('INVALID_RESPONSE');
   }
   function sessionTag(context) {
-    return Array.from(sha1(utf8Bytes(JSON.stringify([account(context).uin, cookieText(context), String(context.config.uin || '')]))),
+    return Array.from(sha1(utf8Bytes(JSON.stringify([account(context).uin, cookieText(context), appCredential(context)?.loginType || 0, String(context.config.uin || '')]))),
       function (byte) { return byte.toString(16).padStart(2, '0'); }).join('');
   }
   function positiveId(value) {
@@ -259,23 +300,90 @@ import { sha1 } from '@noble/hashes/legacy.js';
     return host.length <= 253 && host.endsWith(AUDIO_HOST_SUFFIX) &&
       host.split('.').every(function (label) { return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label); });
   }
+  const AUDIO_FORMATS = {
+    standard: { prefix: 'M500', extension: '.mp3', mimeType: 'audio/mpeg', sizeKey: 'size_128mp3' },
+    exhigh: { prefix: 'M800', extension: '.mp3', mimeType: 'audio/mpeg', sizeKey: 'size_320mp3' },
+    lossless: { prefix: 'F000', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_flac' },
+    hires: { prefix: 'RS01', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_hires' }
+  };
+  const STANDARD_AAC = [{ prefix: 'C400', sizeKey: 'size_96aac' }, { prefix: 'C200', sizeKey: 'size_48aac' }];
+  function matchesFormat(filename, format) {
+    return filename.length > 4 + format.extension.length && filename.slice(0, 4).toUpperCase() === format.prefix && filename.toLowerCase().endsWith(format.extension);
+  }
+  function trialFilename(filename) {
+    return /^O802.*\.ogg$/i.test(filename) || /^RS\d\d/i.test(filename) && !matchesFormat(filename, AUDIO_FORMATS.hires);
+  }
+  function playbackCatalog(trackId, stage, context, state) {
+    if (!mid(trackId)) return failure('NOT_FOUND');
+    const param = { ctx: 0, client: 1, types: [0], modify_stamp: [0], mids: [trackId] };
+    const next = Object.assign({}, state, { stage, trackId, playbackCatalog: true });
+    const credential = appCredential(context);
+    if (credential) {
+      next.appPlayback = true;
+      return requestAndroid('music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo', param, next, context, credential);
+    }
+    // The Web catalog hides Hi-Res sizes. The public Lite catalog preserves them.
+    return request('track', 'music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo', param, next, context, true);
+  }
+  function playbackCatalogFallback(state, context) {
+    return detail(state.trackId, state.stage, context, Object.assign({}, state, { playbackCatalog: false }));
+  }
+  function playbackQualities(file, catalog) {
+    return Object.keys(AUDIO_FORMATS).filter(function (quality) {
+      const available = statusCode(file[AUDIO_FORMATS[quality].sizeKey]);
+      return available === null || available > 0 || !catalog && quality === 'hires' ||
+        quality === 'standard' && STANDARD_AAC.some(function (format) { return statusCode(file[format.sizeKey]) > 0; });
+    });
+  }
+  function playbackRequest(song, state, context) {
+    const denied = requireAuth(context); if (denied) return denied;
+    const file = object(song.file) ? song.file : {};
+    const next = Object.assign({}, state, { stage: 'playback', file, playbackCatalog: false });
+    const format = AUDIO_FORMATS[state.quality];
+    const mediaMid = mid(file.media_mid) ? file.media_mid : song.mid + song.mid;
+    if (state.appPlayback) {
+      const credential = appCredential(context);
+      if (!credential) return authError(context);
+      if (statusCode(file[format.sizeKey]) === 0) return failure('UNAVAILABLE');
+      next.requestedFilename = format.prefix + mediaMid + format.extension;
+      return requestAndroid('music.vkey.GetVkey', 'UrlGetVkey', {
+        uin: credential.musicId, filename: [next.requestedFilename], guid: state.guid,
+        songmid: [song.mid], songtype: [Number(song.type) || 0], ctx: 0
+      }, next, context, credential);
+    }
+    // Lite returns type 1 for tracks queried with Web song type 0.
+    const songType = state.playbackCatalog ? 0 : Number(song.type) || 0;
+    const param = { guid: state.guid, songmid: [song.mid], songtype: [songType],
+      uin: account(context).uin, loginflag: 1, platform: '20', xcdn: 1 };
+    const exact = state.quality !== 'standard';
+    if (exact) {
+      if (state.playbackCatalog && statusCode(file[format.sizeKey]) === 0) return failure('UNAVAILABLE');
+      param.filename = [format.prefix + mediaMid + format.extension];
+    }
+    return request('playback', exact ? 'music.vkey.GetVkey' : 'music.vkey.GetEVkey', exact ? 'UrlGetVkey' : 'GetUrl', param,
+      next, context, false);
+  }
   function resource(data, state, context) {
-    if (data.retcode !== undefined && Number(data.retcode) !== 0) return Number(data.retcode) === 104009 ? authError(context) : failure('UNAVAILABLE');
-    const item = (data.midurlinfo || []).find(function (entry) { return entry.songmid === state.trackId; });
-    if (!item || !item.purl) return Number(data.retcode) === 104009 ? authError(context) : failure('UNAVAILABLE');
-    if (item.result !== undefined && Number(item.result) !== 0) return failure('UNAVAILABLE');
-    const actualFilename = decodedCookie(String(item.purl).split(/[?#]/)[0].split('/').pop());
-    const filename = String(item.filename || actualFilename);
+    if (data.retcode !== undefined) { const error = statusError(statusCode(data.retcode), context); if (error) return error; }
+    if (data.midurlinfo === undefined) return failure('UNAVAILABLE');
+    if (!Array.isArray(data.midurlinfo)) return failure('INVALID_RESPONSE');
+    const item = data.midurlinfo.find(function (entry) { return object(entry) && entry.songmid === state.trackId; });
+    if (!item) return failure('UNAVAILABLE');
+    if (item.result !== undefined) { const error = statusError(statusCode(item.result), context); if (error) return error; }
+    if (!item.purl || (state.appPlayback || state.quality !== 'standard') && item.ekey) return failure('UNAVAILABLE');
+    if (typeof item.purl !== 'string' || item.filename != null && typeof item.filename !== 'string') return failure('INVALID_RESPONSE');
+    const actualFilename = decodedCookie(item.purl.split(/[?#]/)[0].split('/').pop());
+    const filename = item.filename || actualFilename;
     // A trial segment must never replace a full recording in automatic fallback.
-    if (/^RS\d\d/i.test(filename) || /^RS\d\d/i.test(actualFilename) || item.is_trial || item.isTry) return failure('UNAVAILABLE');
+    const isTrial = item.is_trial && item.is_trial !== '0' || item.isTry && item.isTry !== '0';
+    if (trialFilename(filename) || trialFilename(actualFilename) || isTrial) return failure('UNAVAILABLE');
     if (!/^[A-Za-z0-9_.-]+$/.test(actualFilename) || filename !== actualFilename) return failure('INVALID_RESPONSE');
-    let quality, mimeType, sizeKey;
-    if (/^M500.*\.mp3$/i.test(filename)) { quality = 'standard'; mimeType = 'audio/mpeg'; sizeKey = 'size_128mp3'; }
-    else if (/^M800.*\.mp3$/i.test(filename)) { quality = 'exhigh'; mimeType = 'audio/mpeg'; sizeKey = 'size_320mp3'; }
-    else if (/^C400.*\.m4a$/i.test(filename) || /^C200.*\.m4a$/i.test(filename)) { quality = 'standard'; mimeType = 'audio/mp4'; }
-    else if (/^F000.*\.flac$/i.test(filename)) { quality = 'lossless'; mimeType = 'audio/flac'; sizeKey = 'size_flac'; }
-    else return failure('INVALID_RESPONSE');
-    let uri = String(item.purl);
+    const quality = Object.keys(AUDIO_FORMATS).find(function (level) { return matchesFormat(filename, AUDIO_FORMATS[level]); });
+    const aac = filename.toLowerCase().endsWith('.m4a') && STANDARD_AAC.some(function (format) { return filename.slice(0, 4).toUpperCase() === format.prefix; });
+    if (!quality && !aac) return failure('INVALID_RESPONSE');
+    if ((quality || 'standard') !== state.quality) return failure('UNAVAILABLE');
+    if (state.requestedFilename && filename !== state.requestedFilename) return failure('INVALID_RESPONSE');
+    let uri = item.purl;
     if (/^https?:\/\//i.test(uri)) {
       if (!approvedAudioUrl(uri)) return failure('UNSUPPORTED');
       uri = uri.replace(/^http:/i, 'https:');
@@ -283,20 +391,27 @@ import { sha1 } from '@noble/hashes/legacy.js';
       if (/^(?:\/\/|[a-z]+:)/i.test(uri)) return failure('INVALID_RESPONSE');
       const supplied = [].concat(data.thirdip || [], data.sip || []).filter(function (base) { return typeof base === 'string'; });
       const allowed = supplied.find(approvedAudioUrl);
+      if (!allowed && state.appPlayback) {
+        if (state.stage === 'playback-cdn') return failure('UNSUPPORTED');
+        const known = { expiration: data.expiration, midurlinfo: [item] };
+        return requestAndroid('music.audioCdnDispatch.cdnDispatch', 'GetCdnDispatch', { guid: state.guid, uid: '0', use_new_domain: 1, use_ipv6: 1 },
+          Object.assign({}, state, { stage: 'playback-cdn', playbackData: known }), context, null);
+      }
       if (supplied.length && !allowed) return failure('UNSUPPORTED');
       const base = allowed ? allowed.replace(/^http:/i, 'https:').replace(/\/$/, '') : 'https://ws6.stream.qqmusic.qq.com';
       uri = base + '/' + uri.replace(/^\//, '');
     }
-    const seconds = Number(data.expiration);
+    const seconds = statusCode(data.expiration);
     const mediaMid = String(state.file.media_mid || '');
-    const sourceSize = sizeKey && mid(mediaMid) && filename.slice(4, filename.lastIndexOf('.')) === mediaMid ? Number(state.file[sizeKey]) : 0;
+    const format = AUDIO_FORMATS[quality];
+    const sourceSize = format && mid(mediaMid) && filename.slice(4, filename.lastIndexOf('.')) === mediaMid ? statusCode(state.file[format.sizeKey]) : 0;
     const resource = {
-      uri: uri, quality: quality, mimeType: mimeType,
+      uri: uri, quality: state.quality, mimeType: aac ? 'audio/mp4' : format.mimeType,
       headers: { Referer: 'https://y.qq.com/', 'User-Agent': UA },
       expiresAtMs: Date.now() + (seconds > 0 ? Math.max(1, seconds - 30) : 120) * 1000,
       contentId: filename + ':' + (sourceSize > 0 ? sourceSize : ''), cachePolicy: 'NO_STORE'
     };
-    if (Number.isFinite(sourceSize) && sourceSize > 0) resource.contentLength = sourceSize;
+    if (sourceSize > 0) resource.contentLength = sourceSize;
     return finish(resource, state);
   }
 
@@ -421,43 +536,46 @@ import { sha1 } from '@noble/hashes/legacy.js';
     return cgi('/rsc/fcgi-bin/fcg_get_profile_homepage.fcg', { cid: 205360838, ct: 20, userid: 0, reqfrom: 1, reqtype: 0, needNewCode: 0 },
       Object.assign({}, state, { selfProfile: true, sessionTag: sessionTag(context) }), context);
   }
-  function webCookieContext(context, cookie) {
-    return Object.assign({}, context, {
-      config: Object.assign({}, context.config, { uin: '' }),
-      storage: Object.assign(protocolStorage(context), { cookie: cookie, manualCookieTag: manualCookieTag(context) })
-    });
+  function appLoginContext(context, credential) {
+    return Object.assign({}, context, { storage: Object.assign(protocolStorage(context), {
+      appSession: JSON.stringify(credential), manualCookieTag: manualCookieTag(context)
+    }) });
+  }
+  function qrCodeId(value) {
+    return typeof value === 'string' && /^[A-Za-z0-9._-]{1,256}$/.test(value);
   }
   function loginFeature(params, context) {
-    if (params.feature !== 'login' || !['webLogin', 'sessionState', 'logout'].includes(params.action)) return failure('UNSUPPORTED');
-    if (params.action === 'sessionState') {
+    const action = params.action;
+    if (params.feature !== 'login' || !['appQrLogin', 'sessionState', 'logout'].includes(action)) return failure('UNSUPPORTED');
+    if (action === 'sessionState') {
       const authenticated = requireAuth(context) === null;
-      return { result: { authenticated: authenticated, kind: authenticated ? 'web' : null } };
+      return { result: { authenticated: authenticated, kind: authenticated ? (appCredential(context) ? 'mobile' : 'web') : null } };
     }
-    if (params.action === 'logout') return finish(true, { protocolStorage: Object.assign(protocolStorage(context), { cookie: '', manualCookieTag: manualCookieTag(context) }) });
+    if (action === 'logout') {
+      const storage = Object.assign(protocolStorage(context), { cookie: '', manualCookieTag: manualCookieTag(context) });
+      delete storage.appSession;
+      return finish(true, { protocolStorage: storage });
+    }
     const continuation = (params.parameters || {}).$continuation;
     if (!continuation) {
-      if (typeof context.secureRandomBase64 !== 'string' || !/^[A-Za-z0-9+/]{342}==$/.test(context.secureRandomBase64)) return failure('UNSUPPORTED');
-      return { result: { hostEffect: { type: 'web.auth', parameters: {
-        url: LOGIN_URL, title: 'QQ 音乐登录', allowedHosts: LOGIN_HOSTS.slice(), cookieHosts: LOGIN_COOKIE_HOSTS.slice(), cookieNames: LOGIN_COOKIE_NAMES.slice()
-      } }, continuation: { action: 'webLogin', nonce: context.secureRandomBase64.slice(0, 32), expiresAt: Date.now() + WEB_LOGIN_TTL_MS, sessionTag: sessionTag(context) } } };
+      return requestAndroid('music.login.LoginServer', 'CreateQRCode', { tmeAppID: 'qqmusic', ct: 11, cv: 20090008 },
+        { stage: 'app-login-qr', sessionTag: sessionTag(context) }, context, null, { ct: 23, cv: 0 });
     }
     const state = continuation.state, effect = continuation.effect;
-    if (!object(state) || state.action !== 'webLogin' || !/^[A-Za-z0-9+/]{32}$/.test(state.nonce || '') ||
-        !Number.isSafeInteger(state.expiresAt) || state.expiresAt < Date.now() || state.expiresAt > Date.now() + WEB_LOGIN_TTL_MS || state.sessionTag !== sessionTag(context)) return failure('AUTH_EXPIRED');
-    if (!object(effect) || effect.ok !== true) return failure(effect && effect.code === 'CANCELLED' ? 'CANCELLED' : 'UNAVAILABLE');
-    const cookies = object(effect.result) && effect.result.cookies;
-    if (!object(cookies)) return failure('INVALID_RESPONSE');
-    const parts = [];
-    for (const name of LOGIN_COOKIE_NAMES) if (Object.hasOwn(cookies, name)) {
-      const value = cookies[name];
-      if (typeof value !== 'string' || value.length > 8192 || /[;\r\n\u0000]/.test(value)) return failure('INVALID_RESPONSE');
-      if (value) parts.push(name + '=' + value);
+    if (!object(state) || state.action !== action || !qrCodeId(state.qrcodeId) || !Number.isSafeInteger(state.expiresAt) ||
+        state.expiresAt < Date.now() || state.expiresAt > Date.now() + APP_LOGIN_TTL_MS || state.sessionTag !== sessionTag(context)) return failure('AUTH_EXPIRED');
+    if (!object(effect) || effect.ok !== true) {
+      const code = effect?.code;
+      if (code === 'CANCELLED') return { result: { status: 'cancelled' } };
+      return failure(['AUTH_REQUIRED', 'AUTH_EXPIRED', 'NETWORK', 'TIMEOUT', 'INVALID_RESPONSE', 'PLUGIN', 'UNSUPPORTED', 'PERMISSION_DENIED'].includes(code) ? code : 'UNAVAILABLE');
     }
-    const cookie = parts.join('; ');
-    if (cookie.length > 16384) return failure('INVALID_RESPONSE');
-    const candidate = webCookieContext(context, cookie);
-    if (requireAuth(candidate)) return failure('AUTH_REQUIRED');
-    return profile({ stage: 'web-login-profile', webCookie: cookie, previousSessionTag: state.sessionTag }, candidate);
+    const approved = effect.result;
+    if (!object(approved) || !musicId(approved.musicId) || !musicToken(approved.token) ||
+        approved.qrcodeId !== undefined && approved.qrcodeId !== state.qrcodeId) return failure('INVALID_RESPONSE');
+    const id = Number(approved.musicId);
+    return requestAndroid('music.login.LoginServer', 'Login', {
+      musicid: Number.isSafeInteger(id) ? id : approved.musicId, qrCodeID: state.qrcodeId, token: approved.token
+    }, { stage: 'app-login-exchange', sessionTag: state.sessionTag, approvedMusicId: approved.musicId }, context, null, { tmeLoginType: 6 });
   }
   function playlistRequest(params, stage, context, extra) {
     const state = Object.assign({}, page(params), extra, { stage: stage, playlistId: String(params.playlistId || '') });
@@ -498,7 +616,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     } else {
       if (!state.categoryId || state.categoryId === 'recommend') nodes.recommend = moduleCall('music.playlist.PlaylistSquare', 'GetRecommendFeed', { From: state.offset, Size: state.limit });
       if (!state.categoryId || state.categoryId === 'tracks') nodes.songs = moduleCall('newsong.NewSongServer', 'get_new_song_info', { type: 5 });
-      if (!state.categoryId || state.categoryId === 'albums') nodes.albums = moduleCall('newalbum.NewAlbumServer', 'get_new_album_info', { area: 1, sin: state.offset, num: state.limit });
+      if (!state.categoryId || state.categoryId === 'albums') nodes.albums = moduleCall('newalbum.NewAlbumServer', 'get_new_album_info', { area: 1, start: state.offset, sin: 0, num: state.limit });
       if (state.categoryId === 'charts') nodes.charts = moduleCall('musicToplist.ToplistInfoServer', 'GetAll', {});
       if (Object.keys(nodes).length === (kind === 'discover' ? 1 : 0)) return failure('UNSUPPORTED');
     }
@@ -542,6 +660,36 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const millis = 1000 * (3600 * now.getHours() + 60 * now.getMinutes() + now.getSeconds()) + now.getMilliseconds();
     return (BigInt(kind) * 18014398509481984n + BigInt(Math.round(Math.random() * 4194304)) * 4294967296n + BigInt(millis)).toString();
   }
+  function searchSuggestions(params) {
+    const query = typeof params.query === 'string' ? params.query.trim() : '';
+    if (!query || query.length > 256) return { result: { items: [] } };
+    const url = 'https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&platform=yqq.json&utf8=1&uin=0&key=';
+    return { request: {
+      url: url + encodeURIComponent(query), method: 'GET', headers: { Accept: 'application/json', Referer: 'https://y.qq.com/', 'User-Agent': UA },
+      errorResponse: true,
+    }, state: { key: '@cgi', stage: 'suggestions', query: query } };
+  }
+  function fallbackSuggestions(state, context) {
+    return searchRequest({
+      stage: 'suggestions-fallback', query: state.query, searchTransport: 'lite', searchType: 0,
+      searchId: searchId('track'), searchOffset: 0, fetchSize: 20,
+    }, Object.assign({}, context, { config: {}, storage: {} }));
+  }
+  function suggestions(groups, limit) {
+    const items = new Map();
+    for (const [type, rows] of groups) {
+      for (const row of rows) {
+        const name = object(row) && (row.name || row.title);
+        if (!name || typeof name !== 'string' || !mid(row.mid)) continue;
+        const label = text(name).trim();
+        const key = type + ':' + row.mid;
+        if (!label || label.length > 1000 || items.has(key)) continue;
+        items.set(key, { id: row.mid, type: type, name: label });
+        if (items.size >= limit) return { result: { items: Array.from(items.values()) } };
+      }
+    }
+    return { result: { items: Array.from(items.values()) } };
+  }
   const operations = {
     'feed.home': function (params, context) { return feed(params, context, 'home'); }, 'feed.discover': function (params, context) { return feed(params, context, 'discover'); },
     'catalog.search': function (params, context) {
@@ -558,8 +706,16 @@ import { sha1 } from '@noble/hashes/legacy.js';
     },
     'catalog.track': function (params, context) { return detail(params.trackId, 'detail', context); },
     'lyrics.get': function (params, context) { return detail(params.trackId, 'lyrics-detail', context); },
+    'playback.qualities': function (params, context) {
+      const denied = requireAuth(context);
+      return denied || playbackCatalog(params.trackId, 'playback-qualities', context, { sessionTag: sessionTag(context) });
+    },
     'playback.resolve': function (params, context) {
-      const denied = requireAuth(context); return denied || detail(params.trackId, 'playback-detail', context);
+      const denied = requireAuth(context); if (denied) return denied;
+      const quality = String(params.quality || 'standard').trim().toLowerCase();
+      if (!Object.hasOwn(AUDIO_FORMATS, quality)) return failure('UNAVAILABLE');
+      const state = { quality: quality, sessionTag: sessionTag(context) };
+      return quality === 'standard' && !appCredential(context) ? detail(params.trackId, 'playback-detail', context, state) : playbackCatalog(params.trackId, 'playback-detail', context, state);
     },
     'playlist.get': function (params, context) { return playlistRequest(params, 'playlist.get', context); },
     'playlist.tracks': function (params, context) { return playlistRequest(params, 'playlist.tracks', context); },
@@ -596,7 +752,10 @@ import { sha1 } from '@noble/hashes/legacy.js';
     },
     'collection.saved': function (params, context) { return collection(params, context, false); },
     'collection.save': function (params, context) { return collection(params, context, true); },
-    'feature.invoke': loginFeature
+    'feature.invoke': function (params, context) {
+      if (params.feature === 'discovery' && params.action === 'searchSuggestions') return searchSuggestions(params.parameters || {});
+      return loginFeature(params, context);
+    }
   };
   ['library.likedTracks', 'library.createdPlaylists', 'library.savedPlaylists', 'library.savedAlbums', 'library.followedArtists'].forEach(function (operation) {
     operations[operation] = function (params, context) { return library(operation, params, context); };
@@ -605,24 +764,73 @@ import { sha1 } from '@noble/hashes/legacy.js';
     operations[operation] = function (params, context) { return mutation(params, context, operation); };
   });
   operations.onResponse = function (operation, response, state, context) {
-    if (state.stage === 'web-login-profile') {
+    if (state.androidPending) {
+      if (state.sessionTag && state.sessionTag !== sessionTag(context)) return authError(context);
+      const data = readResponse(response, state.key, context, false, false);
+      if (data.error) return data;
+      const session = androidSession(data.session, context.device);
+      if (!session) return failure('INVALID_RESPONSE');
+      state.androidSession = session;
+      if (session.installationId && !context.readOnlyStorage) state.protocolStorage.androidSession = JSON.stringify(session);
+      const pending = state.androidPending;
+      delete state.androidPending;
+      return requestAndroid(pending.module, pending.method, pending.param, state, context, pending.credential, pending.commOverrides);
+    }
+    if (state.stage === 'app-login-profile') {
       if (operation !== 'feature.invoke' || state.previousSessionTag !== sessionTag(context)) return failure('AUTH_EXPIRED');
-      const candidate = webCookieContext(context, state.webCookie);
+      const candidate = appLoginContext(context, state.appCredential);
       const data = readResponse(response, state.key, candidate, false, state.ag1);
       if (data.error) return data;
       const owner = profileOwner(data, candidate, state);
       if (!owner || typeof data.creator.nick !== 'string' || !data.creator.nick.trim()) return failure('INVALID_RESPONSE');
-      state.protocolStorage = Object.assign(protocolStorage(context), { cookie: state.webCookie, manualCookieTag: manualCookieTag(context) });
+      state.protocolStorage = Object.assign(protocolStorage(context), state.protocolStorage, {
+        appSession: JSON.stringify(state.appCredential), cookie: '', manualCookieTag: manualCookieTag(context)
+      });
       return finish({ authenticated: true, accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) }, state);
     }
     if (state.sessionTag && state.sessionTag !== sessionTag(context)) return authError(context);
     const data = readResponse(response, state.key, context, state.allowEmpty, state.ag1);
     if (data.error) {
+      if (state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
+      if (state.stage === 'suggestions') return fallbackSuggestions(state, context);
       if (state.stage === 'album.tracks' && state.albumMetadata) return finish(state.albumMetadata, state);
       if (state.stage === 'search' && ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'INVALID_RESPONSE'].indexOf(data.error) >= 0) {
         const fallback = searchFallback(state, context); if (fallback) return fallback;
       }
       return state.ownerPurpose === 'read' ? finish(state.readonlyPlaylist, state) : data;
+    }
+    if (state.stage === 'app-login-qr') {
+      if (operation !== 'feature.invoke' || !qrCodeId(data.qrcodeID) || typeof data.qrcode !== 'string') return failure('INVALID_RESPONSE');
+      const imageBase64 = data.qrcode.replace(/^data:image\/png;base64,/, '');
+      if (imageBase64.length > 48 * 1024 || imageBase64.length % 4 !== 0 ||
+          !/^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(imageBase64)) return failure('INVALID_RESPONSE');
+      return { result: { hostEffect: { type: 'sdk.call', parameters: {
+        name: APP_LOGIN_SDK, arguments: { qrcodeId: data.qrcodeID, imageBase64: imageBase64 }
+      } }, continuation: { action: 'appQrLogin', qrcodeId: data.qrcodeID,
+        expiresAt: Date.now() + APP_LOGIN_TTL_MS, sessionTag: state.sessionTag } } };
+    }
+    if (state.stage === 'app-login-exchange') {
+      if (operation !== 'feature.invoke') return failure('INVALID_RESPONSE');
+      if (data.code !== undefined) { const error = statusError(statusCode(data.code), context); if (error) return error; }
+      const numericId = ownerUin(data.musicid);
+      const id = data.str_musicid || numericId;
+      if (id !== state.approvedMusicId || numericId && numericId !== id || !musicToken(data.musickey)) return failure('INVALID_RESPONSE');
+      const suppliedType = data.loginType ?? data.login_type;
+      const loginType = suppliedType === undefined ? (data.musickey.startsWith('W_X') ? 1 : 2) : statusCode(suppliedType);
+      if (![1, 2, 6].includes(loginType)) return failure('INVALID_RESPONSE');
+      const credential = { musicId: id, musicKey: data.musickey, loginType: loginType };
+      return profile({ stage: 'app-login-profile', appCredential: credential, previousSessionTag: state.sessionTag,
+        protocolStorage: state.protocolStorage }, appLoginContext(context, credential));
+    }
+    if (state.stage === 'suggestions') {
+      const types = { song: 'track', singer: 'artist', album: 'album' };
+      const groups = Object.entries(types).filter(function ([key]) { return Array.isArray(data[key]?.itemlist); })
+        .map(function ([key, type]) { return [type, data[key].itemlist]; });
+      return groups.length ? suggestions(groups, 20) : fallbackSuggestions(state, context);
+    }
+    if (state.stage === 'suggestions-fallback') {
+      const rows = data.body?.item_song;
+      return Array.isArray(rows) ? suggestions([['track', rows]], 5) : failure('INVALID_RESPONSE');
     }
     if (state.stage === 'search') {
       const desktop = state.searchTransport === 'desktop';
@@ -682,17 +890,22 @@ import { sha1 } from '@noble/hashes/legacy.js';
       return finish(result, state);
     }
     if (state.stage === 'detail') { const result = track(data.track_info, context); return result && result.trackId === state.trackId ? finish(result, state) : failure('NOT_FOUND'); }
-    if (state.stage === 'lyrics-detail' || state.stage === 'playback-detail' || state.stage === 'like-detail') {
-      const song = data.track_info;
+    if (state.stage === 'lyrics-detail' || state.stage === 'playback-detail' || state.stage === 'playback-qualities' || state.stage === 'like-detail') {
+      const song = state.playbackCatalog ? (Array.isArray(data.tracks) && data.tracks.find(function (track) { return object(track) && track.mid === state.trackId; })) : data.track_info;
+      if (!song && state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (!song || song.mid !== state.trackId) return failure('NOT_FOUND');
       if (state.stage === 'lyrics-detail') return request('lyric', 'music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', { songMID: song.mid, songID: song.id, qrc: 0, qrc_t: 0, trans: 1, roma: 0, crypt: 0 }, { stage: 'lyrics', trackId: song.mid, guid: state.guid }, context, false);
       if (state.stage === 'like-detail' && !(Number(song.id) > 0)) return failure('NOT_FOUND');
       if (state.stage === 'like-detail') return request('mutation', 'music.musicasset.PlaylistDetailWrite', state.liked ? 'AddSonglist' : 'DelSonglist', { dirId: 201, v_songInfo: [{ songType: Number(song.type) || 0, songId: song.id }] }, { stage: 'mutation', mutationSchema: 'code-only', allowEmpty: true, guid: state.guid, sessionTag: state.sessionTag, verifyTrackId: state.trackId, expectedLiked: state.liked }, context, false);
-      const denied = requireAuth(context); if (denied) return denied;
-      return request('playback', 'music.vkey.GetEVkey', 'GetUrl', { guid: state.guid, songmid: [song.mid], songtype: [Number(song.type) || 0], uin: account(context).uin, loginflag: 1, platform: '20', xcdn: 1 }, { stage: 'playback', trackId: song.mid, file: song.file || {}, guid: state.guid }, context, false);
+      if (state.stage === 'playback-qualities') return finish(playbackQualities(object(song.file) ? song.file : {}, state.playbackCatalog), state);
+      return playbackRequest(song, state, context);
     }
     if (state.stage === 'lyrics') { const lyric = decodeBase64(data.lyric); return finish(lyric ? { text: lyric, translation: decodeBase64(data.trans) || undefined } : null, state); }
     if (state.stage === 'playback') return resource(data, state, context);
+    if (state.stage === 'playback-cdn') {
+      if (data.retcode !== undefined && statusCode(data.retcode) !== 0) return failure('UNAVAILABLE');
+      return resource(Object.assign({}, state.playbackData, { sip: data.sip }), state, context);
+    }
     if (state.stage === 'playlist.get' || state.stage === 'playlist.tracks') {
       if (Number(data.code)) return failure('UNAVAILABLE');
       if (state.stage === 'playlist.get') {
