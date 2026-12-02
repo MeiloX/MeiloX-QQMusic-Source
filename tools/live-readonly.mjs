@@ -8,6 +8,9 @@ import { decodeHostResponse } from '../src/transport.js';
 const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const probes = [
   ['catalog.track', { trackId: '0039MnYb0qxYhV' }],
+  ['catalog.tracks', { trackIds: ['0039MnYb0qxYhV'] }],
+  ['links.resolve', { url: 'https://y.qq.com/n/ryqq/singer/4558' }],
+  ['feature.invoke', { feature: 'discovery', action: 'topLists', parameters: {} }],
   ['feed.home', { offset: 0, limit: 3 }],
   ['feed.discover', { offset: 0, limit: 3 }],
   ['album.get', { albumId: '000LFWfZ3G7QtG' }],
@@ -49,6 +52,9 @@ for (const [operation, params] of (process.argv.includes('--feeds') ? probes.fil
     value = JSON.parse(vm.runInContext('JSON.stringify(sourcePlugin.onResponse(op, response, state, context))', isolated, { timeout: 1000 }));
   }
   assert.ok(value && !value.error && value.result !== undefined, 'Public QQ catalog callback rejected its response');
+  if (operation === 'catalog.tracks') assert.deepEqual(value.result.map(track => track.trackId), params.trackIds);
+  if (operation === 'links.resolve') assert.equal(value.result?.contentRef?.contentId, '0025NhlN2yWrP4');
+  if (params.action === 'topLists') assert.ok(value.result.list?.some(chart => chart.id.startsWith('chart:')));
   if (operation.startsWith('feed.')) assert.ok(value.result.sections?.some(section => section.items?.length > 0), 'Public QQ feed has no projected content');
 }
 console.log('Anonymous public catalog checks passed; no account or playback URL was requested.');

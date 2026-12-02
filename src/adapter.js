@@ -2,6 +2,13 @@
 import { encodeRequest, decodeHostResponse, utf8Bytes } from './transport.js';
 import { androidSession, encodeAndroidRequest, storedAndroidSession } from './android-transport.js';
 import { sha1 } from '@noble/hashes/legacy.js';
+import { musicLink } from './links.js';
+import { createSocialFeatures } from './social-features.js';
+import { recentSongsModule, recentSongs, listeningRequest } from './history.js';
+import { dailyCardAndPlaylists, distinctTracks, personalHomeSections, previousRankMonth, releaseTitle } from './recommendations.js';
+import { rankDates, rankModule, rankTrackRows } from './rank.js';
+import { artistProfile, discoveryModules, discoveryResult, listeningReport, listeningReportPlan, radarModule, songWiki, wikiAttributes, wikiModules } from './catalog-features.js';
+import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram, radioSections } from './library-features.js';
 /* QQ Music source adapter for the web and Android client contracts. */
 (function () {
   'use strict';
@@ -117,6 +124,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const headers = { 'Content-Type': 'application/json', Accept: 'application/json', Referer: 'https://y.qq.com/', 'User-Agent': UA };
     if (cookie && !lite) headers.Cookie = cookie;
     state.guid = state.guid || guid(context);
+    if (context.readOnlyStorage) state.readOnlyStorage = true;
     state.protocolStorage = state.protocolStorage || protocolStorage(context);
     state.ag1 = !lite;
     const plain = { url: API, method: 'POST', headers: headers, body: JSON.stringify(body) };
@@ -134,6 +142,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     state.key = 'req_0';
     state.ag1 = false;
     state.guid = state.guid || guid(context);
+    if (context.readOnlyStorage) state.readOnlyStorage = true;
     state.protocolStorage = state.protocolStorage || protocolStorage(context);
     const session = state.androidSession || storedAndroidSession(state.protocolStorage.androidSession, context.device);
     if (session) {
@@ -178,6 +187,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     return result;
   }
   function finish(result, state) {
+    if (state.readOnlyStorage) return { result };
     const storage = Object.assign({}, state.protocolStorage);
     if (state.guid) storage.guid = state.guid;
     return { result: result, storage: storage };
@@ -276,6 +286,32 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const code = statusCode(data.result);
     return code === null ? failure('INVALID_RESPONSE') : code === 0 ? null : failure('UNAVAILABLE');
   }
+  // The host accepts at most 256 KiB for the whole lyrics response, including JSON escaping.
+  function lyricFrame(text, translation, words, romanization, state) {
+    const limit = 256 * 1024;
+    if (text.length > limit) return failure('INVALID_RESPONSE');
+    const frame = { result: { text } };
+    let available = limit - utf8Bytes(JSON.stringify(frame)).length;
+    if (available < 0) return failure('INVALID_RESPONSE');
+    function append(target, key, value) {
+      if (!value || (typeof value === 'string' && value.length > available)) return;
+      // The enclosing braces are replaced by a comma when adding the field.
+      const fieldSize = utf8Bytes(JSON.stringify({ [key]: value })).length - 1;
+      if (fieldSize <= available) {
+        target[key] = value;
+        available -= fieldSize;
+      }
+    }
+    append(frame.result, 'translation', translation);
+    append(frame.result, 'encodedQrc', words);
+    if (encodedLyric(romanization)) append(frame.result, 'encodedRomanization', romanization);
+    else append(frame.result, 'romanization', decodeBase64(romanization));
+    append(frame, 'storage', finish(null, state).storage);
+    return frame;
+  }
+  function encodedLyric(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 262144 && value.length % 16 === 0 && /^[0-9a-f]+$/i.test(value);
+  }
   function decodeBase64(value) {
     if (!value) return '';
     if (value[0] === '[' || value[0] === '<') return value;
@@ -304,9 +340,21 @@ import { sha1 } from '@noble/hashes/legacy.js';
     standard: { prefix: 'M500', extension: '.mp3', mimeType: 'audio/mpeg', sizeKey: 'size_128mp3' },
     exhigh: { prefix: 'M800', extension: '.mp3', mimeType: 'audio/mpeg', sizeKey: 'size_320mp3' },
     lossless: { prefix: 'F000', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_flac' },
-    hires: { prefix: 'RS01', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_hires' }
+    hires: { prefix: 'RS01', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_hires' },
+    sky: { prefix: 'Q001', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 2, requiresSize: true },
+    jymaster: { prefix: 'AI00', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 0, requiresSize: true },
+    dolby: { prefix: 'D004', extension: '.mp4', mimeType: 'audio/mp4', sizeKey: 'size_dolby', requiresSize: true }
   };
+  const SKY_71 = { prefix: 'Q003', extension: '.ogg', mimeType: 'audio/ogg', sizeKey: 'size_new', sizeIndex: 6, requiresSize: true };
+  function playbackFormat(quality, file) {
+    const format = AUDIO_FORMATS[quality];
+    return quality === 'sky' && !(audioSize(file, format) > 0) && audioSize(file, SKY_71) > 0 ? SKY_71 : format;
+  }
   const STANDARD_AAC = [{ prefix: 'C400', sizeKey: 'size_96aac' }, { prefix: 'C200', sizeKey: 'size_48aac' }];
+  function audioSize(file, format) {
+    const value = file[format.sizeKey];
+    return statusCode(format.sizeIndex === undefined ? value : value?.[format.sizeIndex]);
+  }
   function matchesFormat(filename, format) {
     return filename.length > 4 + format.extension.length && filename.slice(0, 4).toUpperCase() === format.prefix && filename.toLowerCase().endsWith(format.extension);
   }
@@ -330,7 +378,8 @@ import { sha1 } from '@noble/hashes/legacy.js';
   }
   function playbackQualities(file, catalog) {
     return Object.keys(AUDIO_FORMATS).filter(function (quality) {
-      const available = statusCode(file[AUDIO_FORMATS[quality].sizeKey]);
+      const format = playbackFormat(quality, file), available = audioSize(file, format);
+      if (format.requiresSize) return available > 0;
       return available === null || available > 0 || !catalog && quality === 'hires' ||
         quality === 'standard' && STANDARD_AAC.some(function (format) { return statusCode(file[format.sizeKey]) > 0; });
     });
@@ -339,12 +388,13 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const denied = requireAuth(context); if (denied) return denied;
     const file = object(song.file) ? song.file : {};
     const next = Object.assign({}, state, { stage: 'playback', file, playbackCatalog: false });
-    const format = AUDIO_FORMATS[state.quality];
+    const format = playbackFormat(state.quality, file);
+    if (format.requiresSize && !(audioSize(file, format) > 0)) return failure('UNAVAILABLE');
     const mediaMid = mid(file.media_mid) ? file.media_mid : song.mid + song.mid;
     if (state.appPlayback) {
       const credential = appCredential(context);
       if (!credential) return authError(context);
-      if (statusCode(file[format.sizeKey]) === 0) return failure('UNAVAILABLE');
+      if (audioSize(file, format) === 0) return failure('UNAVAILABLE');
       next.requestedFilename = format.prefix + mediaMid + format.extension;
       return requestAndroid('music.vkey.GetVkey', 'UrlGetVkey', {
         uin: credential.musicId, filename: [next.requestedFilename], guid: state.guid,
@@ -357,12 +407,78 @@ import { sha1 } from '@noble/hashes/legacy.js';
       uin: account(context).uin, loginflag: 1, platform: '20', xcdn: 1 };
     const exact = state.quality !== 'standard';
     if (exact) {
-      if (state.playbackCatalog && statusCode(file[format.sizeKey]) === 0) return failure('UNAVAILABLE');
+      if (state.playbackCatalog && audioSize(file, format) === 0) return failure('UNAVAILABLE');
       param.filename = [format.prefix + mediaMid + format.extension];
     }
     return request('playback', exact ? 'music.vkey.GetVkey' : 'music.vkey.GetEVkey', exact ? 'UrlGetVkey' : 'GetUrl', param,
       next, context, false);
   }
+  function alternateVersions(trackId, context) {
+    const denied = requireAuth(context); if (denied) return denied;
+    if (!mid(trackId)) return failure('NOT_FOUND');
+    return batch({
+      origin: moduleCall('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_mid: trackId }),
+      versions: moduleCall('music.musichallSong.OtherVersionServer', 'GetOtherVersionSongs', { songmid: trackId })
+    }, { stage: 'alternate-list', trackId, sessionTag: sessionTag(context) }, context, false);
+  }
+
+  function checkAlternateVersions(data, state, context) {
+    const origin = node(data, 'origin', context), versions = node(data, 'versions', context);
+    if (origin.error || versions.error) return origin.error ? origin : versions;
+    const original = origin.track_info;
+    if (original?.mid !== state.trackId) return failure('NOT_FOUND');
+    const list = versions.versionList ?? [];
+    if (!Array.isArray(list)) return failure('INVALID_RESPONSE');
+    const credential = appCredential(context);
+    const tracks = [], media = [], types = [], seen = new Set();
+    for (const row of [original, ...list]) {
+      const entry = track(row, context);
+      if (!entry || seen.has(entry.trackId)) continue;
+      const file = mid(row.file?.media_mid) ? row.file.media_mid : row.mid + row.mid;
+      seen.add(entry.trackId);
+      tracks.push(entry);
+      media.push(file);
+      types.push(Number(row.type) || 0);
+      if (tracks.length === 4) break;
+    }
+    if (tracks[0]?.trackId !== state.trackId) return failure('INVALID_RESPONSE');
+    if (tracks.length === 1) return { result: null };
+    const next = { ...state, stage: 'alternate-keys', tracks, media, appPlayback: Boolean(credential) };
+    const param = { guid: state.guid, uin: account(context).uin, songmid: tracks.map(row => row.trackId), songtype: types };
+    if (credential) return requestAndroid('music.vkey.GetVkey', 'UrlGetVkey', {
+      ...param, filename: media.map(value => 'M500' + value + '.mp3'), ctx: 0
+    }, next, context, credential);
+    return request('keys', 'music.vkey.GetEVkey', 'GetUrl', { ...param, loginflag: 1, platform: '20', xcdn: 1 }, next, context, false);
+  }
+
+  function playableAlternate(data, state, context) {
+    if (data.retcode !== undefined) { const error = statusError(statusCode(data.retcode), context); if (error) return error; }
+    if (!Array.isArray(data.midurlinfo)) return failure('INVALID_RESPONSE');
+    const origin = data.midurlinfo.find(row => row?.songmid === state.trackId);
+    if (!origin) return failure('INVALID_RESPONSE');
+    const status = statusCode(origin.result);
+    if (status !== null && status !== 0 && status !== 104003) return statusError(status, context);
+    const isPreview = trialFilename(String(origin.filename || '')) || trialFilename(String(origin.purl || '').split(/[?#]/)[0].split('/').pop()) ||
+      Boolean(statusCode(origin.is_trial) || statusCode(origin.isTry) || origin.is_trial === true || origin.isTry === true);
+    if (!(status === 104003 && !origin.purl || isPreview)) return { result: null };
+    for (let i = 1; i < state.tracks.length; i++) {
+      const entry = state.tracks[i], media = state.media[i];
+      const row = data.midurlinfo.find(value => value?.songmid === entry.trackId);
+      if (!row || row.ekey || !row.purl) continue;
+      if (row.result != null && statusCode(row.result) !== 0) {
+        const error = statusError(statusCode(row.result), context);
+        if (error?.error === 'AUTH_EXPIRED' || error?.error === 'AUTH_REQUIRED') return error;
+        continue;
+      }
+      const filename = String(row.purl).split(/[?#]/)[0].split('/').pop();
+      if (filename !== 'M500' + media + '.mp3' && (state.appPlayback || !STANDARD_AAC.some(format => filename === format.prefix + media + '.m4a'))) continue;
+      const checked = resource(data, { ...state, trackId: entry.trackId, quality: 'standard', file: { media_mid: media }, alternate: entry }, context);
+      if (checked.request) return checked;
+      if (checked.result) return { result: entry };
+    }
+    return { result: null };
+  }
+
   function resource(data, state, context) {
     if (data.retcode !== undefined) { const error = statusError(statusCode(data.retcode), context); if (error) return error; }
     if (data.midurlinfo === undefined) return failure('UNAVAILABLE');
@@ -378,7 +494,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const isTrial = item.is_trial && item.is_trial !== '0' || item.isTry && item.isTry !== '0';
     if (trialFilename(filename) || trialFilename(actualFilename) || isTrial) return failure('UNAVAILABLE');
     if (!/^[A-Za-z0-9_.-]+$/.test(actualFilename) || filename !== actualFilename) return failure('INVALID_RESPONSE');
-    const quality = Object.keys(AUDIO_FORMATS).find(function (level) { return matchesFormat(filename, AUDIO_FORMATS[level]); });
+    const quality = Object.keys(AUDIO_FORMATS).find(function (level) { return matchesFormat(filename, playbackFormat(level, state.file)); });
     const aac = filename.toLowerCase().endsWith('.m4a') && STANDARD_AAC.some(function (format) { return filename.slice(0, 4).toUpperCase() === format.prefix; });
     if (!quality && !aac) return failure('INVALID_RESPONSE');
     if ((quality || 'standard') !== state.quality) return failure('UNAVAILABLE');
@@ -403,8 +519,8 @@ import { sha1 } from '@noble/hashes/legacy.js';
     }
     const seconds = statusCode(data.expiration);
     const mediaMid = String(state.file.media_mid || '');
-    const format = AUDIO_FORMATS[quality];
-    const sourceSize = format && mid(mediaMid) && filename.slice(4, filename.lastIndexOf('.')) === mediaMid ? statusCode(state.file[format.sizeKey]) : 0;
+    const format = playbackFormat(quality, state.file);
+    const sourceSize = format && mid(mediaMid) && filename.slice(4, filename.lastIndexOf('.')) === mediaMid ? audioSize(state.file, format) : 0;
     const resource = {
       uri: uri, quality: state.quality, mimeType: aac ? 'audio/mp4' : format.mimeType,
       headers: { Referer: 'https://y.qq.com/', 'User-Agent': UA },
@@ -416,7 +532,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
   }
 
   const IMAGE_HOSTS = ['y.gtimg.cn', 'music-file.y.qq.com', 'p.qpic.cn', 'qpic.y.qq.com', 'pic6.y.qq.com', 'thirdqq.qlogo.cn', 'q.qlogo.cn'];
-  const EDIT_ACTIONS = ['update', 'delete', 'addTracks', 'removeTracks'];
+  const EDIT_ACTIONS = ['update', 'delete', 'addTracks', 'removeTracks', 'reorderTracks'];
   function editableDirectory(value) { const id = positiveId(value); return id !== null && Number(id) <= 2147483647 && !(Number(id) >= 201 && Number(id) <= 209); }
   function image(value) {
     const url = String(value || '').replace(/^\/\//, 'https://').replace(/^http:/i, 'https:');
@@ -447,15 +563,30 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const count = Number(raw);
     return Number.isSafeInteger(count) && count >= 0 ? count : null;
   }
+  function playlistArtwork(value) {
+    const cover = value.cover;
+    for (const candidate of [value.picurl, value.bigpicUrl, value.picUrl, value.picurl2, cover?.default_url,
+      cover?.medium_url, cover, value.coverUrl, value.cover_url_medium, value.cover_url_small, value.diss_cover,
+      value.imgurl, value.logo, value.pic, value.albumPicUrl, value.albumPic]) {
+      if (typeof candidate !== 'string') continue;
+      const artwork = image(candidate.trim());
+      if (artwork) return artwork;
+    }
+    return '';
+  }
+  function profileFavorite(data) {
+    const row = Array.isArray(data.mymusic) && data.mymusic.find(value => Number(value?.type) === 1);
+    const id = positiveId(row?.id);
+    return id ? { id, title: text(row.title), artworkUrl: playlistArtwork(row) } : null;
+  }
   function playlist(value, own) {
     if (!value) return null;
     const id = String(value.tid || value.id || value.dissid || '');
     const title = text(value.title || value.dissname || value.diss_name || value.dirName || value.name);
     if (!/^\d{1,16}$/.test(id) || !title) return null;
-    const cover = value.cover || {};
     const result = {
       playlistId: id, title: title,
-      artworkUrl: image(value.picurl || cover.default_url || cover.medium_url || value.cover_url_medium || value.cover_url_small || value.diss_cover || value.imgurl || value.logo || value.pic || value.albumPic),
+      artworkUrl: playlistArtwork(value),
       creatorName: text(value.host_nick || value.nickname || (value.creator || value.creator_info || {}).nick || (value.creator || {}).name),
       description: text(value.desc || value.description)
     };
@@ -484,6 +615,10 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const result = { albumId: id, title: title, artists: artists, artworkUrl: image(value.pic || value.albumPic || value.imgurl || value.logo) || photo('T002', value.pmid || (value.photo || {}).pic_mid || id), description: text(value.desc || (value.ex || {}).desc) };
     const count = albumTrackCount(value);
     if (count !== null) result.trackCount = count;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(value.publishDate)) {
+      const date = Date.parse(value.publishDate + 'T00:00:00Z');
+      if (Number.isFinite(date) && date >= 0 && new Date(date).toISOString().slice(0, 10) === value.publishDate) result.publishedAtMs = date;
+    }
     return result;
   }
   function albumTrackCount(value) {
@@ -499,7 +634,8 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const id = String(basic.singer_mid || basic.singerMid || basic.singerMID || basic.MID || basic.mid || '');
     const name = text(basic.name || basic.singerName || basic.Name);
     if (!mid(id) || !name) return null;
-    return { artistId: id, name: name, artworkUrl: image(basic.singerPic || basic.AvatarUrl) || photo('T001', basic.singer_pmid || id), description: text((value.ex_info || {}).desc || value.description) };
+    return { artistId: id, name: name, artworkUrl: image(basic.singerPic || basic.AvatarUrl) || photo('T001', basic.singer_pmid || id),
+      description: text((value.ex_info || {}).desc || value.description).slice(0, 10000), ...artistProfile(value, text) };
   }
   function requireAuth(context) {
     const login = account(context);
@@ -516,6 +652,7 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const headers = { Accept: 'application/json', Referer: 'https://y.qq.com/', 'User-Agent': UA };
     if (cookie) headers.Cookie = cookie;
     state.key = '@cgi'; state.guid = state.guid || guid(context);
+    if (context.readOnlyStorage) state.readOnlyStorage = true;
     state.protocolStorage = state.protocolStorage || protocolStorage(context);
     return { request: { url: 'https://c.y.qq.com' + path + '?' + query, method: 'GET', headers: headers }, state: state };
   }
@@ -575,8 +712,72 @@ import { sha1 } from '@noble/hashes/legacy.js';
   function qrCodeId(value) {
     return typeof value === 'string' && /^[A-Za-z0-9._-]{1,256}$/.test(value);
   }
+  const sessionCookieNames = ['uin', 'p_uin', 'wxuin', 'wxopenid', 'qqmusic_uin', 'qqmusic_key', 'qm_keyst',
+    'p_skey', 'skey', 'p_lskey', 'lskey', 'login_type', 'qqmusic_guid'];
+  function portableCookie(context) {
+    const fields = cookieFields(context);
+    return sessionCookieNames.filter(key => typeof fields[key] === 'string' && fields[key].length)
+      .map(key => key + '=' + fields[key]).join('; ');
+  }
+  function importedCookieContext(context, cookie) {
+    const storage = Object.assign(protocolStorage(context), { cookie, manualCookieTag: manualCookieTag(context) });
+    delete storage.appSession;
+    return Object.assign({}, context, { storage });
+  }
+  function webLogin(action, parameters, context) {
+    const wechat = action === 'wechatWebLogin';
+    const type = wechat ? '2' : '1';
+    const names = ['qqmusic_key', 'qm_keyst', 'qqmusic_uin', 'uin', 'wxuin', 'login_type'];
+    const resumed = parameters?.$continuation;
+    if (!resumed) {
+      const redirect = encodeURIComponent('https://y.qq.com/portal/wx_redirect.html?login_type=' + type + '&surl=https://y.qq.com/');
+      const url = wechat
+        ? 'https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801&response_type=code&scope=snsapi_login&state=STATE&redirect_uri=' + redirect
+        : 'https://graph.qq.com/oauth2.0/show?which=Login&display=pc&response_type=code&client_id=100497308&redirect_uri=' + redirect;
+      return { result: { hostEffect: { type: 'web.auth', parameters: { url,
+        title: wechat ? '微信登录' : 'QQ 登录', freshProfile: true, cookieHosts: ['y.qq.com'], cookieNames: names,
+        allowedHosts: ['*.qq.com', '*.gtimg.com', '*.gtimg.cn', '*.qpic.cn', '*.idqqimg.cn'] } },
+        continuation: { action, sessionTag: sessionTag(context) } } };
+    }
+    if (resumed.state?.action !== action || resumed.state.sessionTag !== sessionTag(context)) return failure('CANCELLED');
+    const effect = resumed.effect;
+    if (effect?.ok !== true) return failure(['CANCELLED', 'NETWORK', 'TIMEOUT', 'PERMISSION_DENIED', 'UNSUPPORTED'].includes(effect?.code) ? effect.code : 'UNAVAILABLE');
+    const fields = effect.result?.cookies;
+    if (!object(fields)) return failure('INVALID_RESPONSE');
+    if (fields.login_type && fields.login_type !== type) return failure('INVALID_RESPONSE');
+    const key = fields.qqmusic_key || fields.qm_keyst;
+    if (!musicToken(key)) return failure('AUTH_REQUIRED');
+    const selected = [];
+    for (const name of names) {
+      const value = fields[name];
+      if (value === undefined) continue;
+      if (!musicToken(value)) return failure('INVALID_RESPONSE');
+      selected.push(name + '=' + value);
+    }
+    const cookie = selected.join('; ');
+    if (cookie.length > 16384) return failure('INVALID_RESPONSE');
+    return verifyCookie(context, cookie);
+  }
+  function verifyCookie(context, cookie) {
+    const candidate = importedCookieContext(context, cookie);
+    if (account({ ...candidate, config: { ...candidate.config, uin: '' } }).uin === '0') return failure('AUTH_REQUIRED');
+    const denied = requireAuth(candidate); if (denied) return denied;
+    return profile({ stage: 'import-cookie-profile', previousSessionTag: sessionTag(context), cookie }, candidate);
+  }
   function loginFeature(params, context) {
     const action = params.action;
+    if (params.feature === 'login' && action === 'exportSession') {
+      const denied = requireAuth(context); if (denied) return denied;
+      const value = portableCookie(context);
+      return value && value.length <= 16384 ? { result: { label: 'QQ Music Cookie', value } } : failure('UNAVAILABLE');
+    }
+    if (params.feature === 'login' && action === 'importCookie') {
+      const raw = params.parameters?.cookie;
+      if (typeof raw !== 'string' || !raw.trim() || raw.length > 16384 || /[\r\n\u0000]/.test(raw)) return failure('INVALID_RESPONSE');
+      const cookie = portableCookie(importedCookieContext(context, raw.trim().replace(/^Cookie:\s*/i, '')));
+      return verifyCookie(context, cookie);
+    }
+    if (params.feature === 'login' && (action === 'webLogin' || action === 'wechatWebLogin')) return webLogin(action, params.parameters, context);
     if (params.feature !== 'login' || !['appQrLogin', 'sessionState', 'logout'].includes(action)) return failure('UNSUPPORTED');
     if (action === 'sessionState') {
       const authenticated = requireAuth(context) === null;
@@ -608,12 +809,30 @@ import { sha1 } from '@noble/hashes/legacy.js';
       musicid: Number.isSafeInteger(id) ? id : approved.musicId, qrCodeID: state.qrcodeId, token: approved.token
     }, { stage: 'app-login-exchange', sessionTag: state.sessionTag, approvedMusicId: approved.musicId }, context, null, { tmeLoginType: 6 });
   }
+  // QQ returns song metadata and the ordered IDs on the same page. Never scan more pages to make an index.
+  const snapshotPageSize = 30;
+  function snapshotLimit(params, fallback) {
+    if (params.includeTracks === false || !(params.includeTracks === true || params.metadataOnly === true || params.metadataLimit != null)) return 0;
+    return Math.min(5000, Math.max(1, Number.isSafeInteger(params.metadataLimit) ? params.metadataLimit : fallback));
+  }
+  function attachSnapshot(result, rows, total, limit, context) {
+    if (!limit || !Array.isArray(rows) || total !== rows.length || rows.length > 100000 ||
+        result.trackCount !== undefined && result.trackCount !== total || !rows.every(row => mid(row?.mid))) return;
+    result.trackCount = total;
+    result.trackIds = rows.map(row => row.mid);
+    result.tracks = distinctTracks(rows.slice(0, limit), row => track(row, context), limit);
+  }
   function playlistRequest(params, stage, context, extra) {
     const state = Object.assign({}, page(params), extra, { stage: stage, playlistId: String(params.playlistId || '') });
+    if (stage === 'playlist.get') {
+      state.offset = 0;
+      state.metadataLimit = snapshotLimit(params, 1);
+    }
+    if (state.playlistId.startsWith('personal:')) return personalPlaylistRequest(state, context);
     const chartMatch = /^chart:(\d{1,6})$/.exec(state.playlistId);
-    if (chartMatch) return request('chart', 'musicToplist.ToplistInfoServer', 'GetDetail', { topid: Number(chartMatch[1]), offset: state.offset, num: state.limit }, Object.assign(state, { chart: true }), context, false);
+    if (chartMatch) return request('chart', 'musicToplist.ToplistInfoServer', 'GetDetail', { topid: Number(chartMatch[1]), offset: state.offset, num: state.metadataLimit ? snapshotPageSize : state.limit }, Object.assign(state, { chart: true }), context, false);
     if (!/^\d{1,16}$/.test(state.playlistId) || !Number.isSafeInteger(Number(state.playlistId))) return failure('NOT_FOUND');
-    return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(state.playlistId), userinfo: 1, tag: 1, orderlist: 1, song_begin: state.offset, song_num: stage === 'playlist.get' || stage === 'playlist-own' ? 1 : state.limit, onlysonglist: 0, enc_host_uin: '' }, state, context, false);
+    return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(state.playlistId), userinfo: 1, tag: 1, orderlist: 1, song_begin: state.offset, song_num: state.metadataLimit ? snapshotPageSize : stage === 'playlist.get' || stage === 'playlist-own' ? 1 : state.limit, onlysonglist: 0, enc_host_uin: '' }, state, context, false);
   }
   function collection(params, context, save) {
     const denied = requireAuth(context); if (denied) return denied;
@@ -634,11 +853,166 @@ import { sha1 } from '@noble/hashes/legacy.js';
     const denied = requireAuth(context); if (denied) return denied;
     const state = Object.assign(page(params), { stage: operation });
     const login = account(context);
-    if (operation === 'library.likedTracks') return profile(Object.assign(state, { stage: 'liked-profile', metadataOnly: params.metadataOnly === true }), context);
+    if (operation === 'library.likedTracks') return profile(Object.assign(state, { stage: 'liked-profile', metadataOnly: params.metadataOnly === true, metadataLimit: snapshotLimit(params, 1) }), context);
     if (operation === 'library.createdPlaylists') return beginOwnerProof(Object.assign(state, { ownerPurpose: 'library' }), context);
     if (operation === 'library.savedPlaylists' || operation === 'library.savedAlbums') return cgi('/fav/fcgi-bin/fcg_get_profile_order_asset.fcg', { ct: 20, cid: 205360956, userid: login.uin, reqtype: operation === 'library.savedPlaylists' ? 3 : 2, sin: state.offset, ein: state.offset + state.limit - (operation === 'library.savedAlbums' ? 1 : 0) }, state, context);
-    return request('library', 'music.concern.RelationList', 'GetFollowSingerList', { From: state.offset, Size: state.limit, HostUin: '' }, state, context, false);
+    const following = followedSingers(state.offset, state.limit);
+    return request('library', following.module, following.method, following.param, state, context, false);
   }
+  const recommendationShelf = () => moduleCall('music.recommend.RecommendFeed', 'get_recommend_feed', {});
+  const personalStation = num => moduleCall('music.radioProxy.MbTrackRadioSvr', 'get_radio_track', { id: 99, num });
+  const followedSingers = (offset, size) => moduleCall('music.concern.RelationList', 'GetFollowSingerList',
+    { From: offset, Size: size, HostUin: '' });
+
+  function accountHomeCards(data, context) {
+    const cards = [];
+    const liked = node(data, 'liked', context);
+    const info = liked.dirinfo;
+    const id = positiveId(info?.id);
+    const first = Array.isArray(liked.songlist) && track(liked.songlist[0], context);
+    if (statusCode(liked.code) === 0 && Number(info?.dirid) === 201 && id && first &&
+        [liked.login_uin, info.host_uin].every(value => value == null || value === '' || String(value) === '0' ||
+          ownerUin(value) === account(context).uin)) {
+      const artwork = playlistArtwork(info) || first.artworkUrl;
+      if (artwork) cards.push({ id: 'liked', title: '我喜欢', artworkUrl: artwork,
+        target: { kind: 'content', contentRef: { type: 'playlist', contentId: id } } });
+    }
+    const following = node(data, 'following', context);
+    for (const row of Array.isArray(following.List) ? following.List : []) {
+      if (row?.IsFollow === false || statusCode(row?.IsFollow) === 0) continue;
+      const singer = artist(row);
+      if (!singer?.artworkUrl || !singer.name.trim()) continue;
+      cards.push({ id: 'followed-' + singer.artistId, title: singer.name, subtitle: '你关注的歌手', artworkUrl: singer.artworkUrl,
+        target: { kind: 'content', contentRef: { type: 'artist', contentId: singer.artistId } } });
+      break;
+    }
+    return cards;
+  }
+
+  function personalPlaylistOwner(context) {
+    const digest = sha1(utf8Bytes('qqmusic:personal:' + account(context).uin));
+    return Array.from(digest.subarray(0, 12), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  function personalPlaylistRequest(state, context) {
+    const denied = requireAuth(context); if (denied) return denied;
+    if (!['playlist.get', 'playlist.tracks'].includes(state.stage)) return failure('UNSUPPORTED');
+    const match = /^personal:([0-9a-f]{24}):(releases|week|month):(latest|[1-9]\d{0,15})$/.exec(state.playlistId);
+    if (!match || match[1] !== personalPlaylistOwner(context)) return failure('NOT_FOUND');
+    const [, , series, value] = match;
+    const metadata = state.stage === 'playlist.get';
+    let query;
+    if (series === 'releases') {
+      if (!Number.isSafeInteger(Number(value))) return failure('NOT_FOUND');
+      query = moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss', { disstid: Number(value), dirid: 0,
+        song_begin: metadata ? 0 : state.offset, song_num: metadata ? (state.metadataLimit ? snapshotPageSize : 1) : state.limit, tag: 1 });
+    } else {
+      if (series === 'week' && value !== 'latest' || series === 'month' && value === 'latest') return failure('NOT_FOUND');
+      query = rankModule(series, series === 'week' ? '' : value);
+      if (!query) return failure('NOT_FOUND');
+    }
+    return recommendationRequest({ personal: query }, Object.assign(state, { stage: 'personal-playlist', series, value, metadata }), context);
+  }
+
+  function personalPlaylistResult(data, state, context) {
+    const content = node(data, 'personal', context);
+    if (content.error) return content;
+    let title, artwork = '', count, rows;
+    if (state.series === 'releases') {
+      const info = content.dirinfo;
+      if (!info || String(info.id) !== state.value || Number(info.dirid) !== 203) return failure('NOT_FOUND');
+      rows = content.songlist;
+      if (!Array.isArray(rows)) return failure('INVALID_RESPONSE');
+      const metadata = playlist(info);
+      title = releaseTitle(metadata?.title);
+      artwork = metadata?.artworkUrl;
+      count = statusCode(content.total_song_num) ?? metadata?.trackCount;
+    } else {
+      rows = rankTrackRows(content);
+      if (!rows) return failure('INVALID_RESPONSE');
+      title = state.series === 'week' ? '一周听歌排行' : Number(state.value.slice(4)) + '月听歌排行';
+    }
+    const tracks = distinctTracks(rows, row => track(row, context), rows.length);
+    if (rows.length && !tracks.length) return failure('INVALID_RESPONSE');
+    if (state.series !== 'releases') count = tracks.length;
+    if (state.metadata) {
+      const result = { playlistId: state.playlistId, title, artworkUrl: artwork || tracks[0]?.artworkUrl || '' };
+      if (Number.isSafeInteger(count) && count >= 0) result.trackCount = count;
+      if (state.series === 'releases' && !Number(content.hasmore)) {
+        attachSnapshot(result, rows, statusCode(content.total_song_num), state.metadataLimit, context);
+      } else if (state.series !== 'releases' && tracks.length === rows.length) {
+        attachSnapshot(result, rows, count, state.metadataLimit, context);
+      }
+      return { result };
+    }
+    if (state.series === 'releases') return paged(tracks, state, count, undefined, rows.length);
+    return paged(tracks.slice(state.offset, state.offset + state.limit), state, count);
+  }
+
+  function userRank(state, context) {
+    const rank = rankModule(state.period, state.date);
+    const nodes = { rank };
+    if (state.withDates) nodes.dates = moduleCall(rank.module, 'GetBar',
+      { type: rank.param.type, optionType: 1, uin: '', version: 'v2', token: '' });
+    return recommendationRequest(nodes, { ...state, stage: 'user-play-records' }, context);
+  }
+
+  function recommendationRequest(nodes, state, context) {
+    const denied = requireAuth(context); if (denied) return denied;
+    const accountId = account(context).uin;
+    const credential = appCredential(context);
+    const fields = cookieFields(context);
+    const musicKey = credential?.musicKey || decodedCookie(fields.qqmusic_key || fields.qm_keyst);
+    const comm = Object.assign(webComm(context), { ct: 19, cv: 1845, uin: accountId });
+    if (musicKey) comm.authst = musicKey;
+    if (credential) Object.assign(comm, { qq: accountId, tmeLoginType: credential.loginType });
+    return send(Object.assign({ comm }, nodes), Object.assign(state, { key: '@batch', sessionTag: sessionTag(context) }), context, false);
+  }
+
+  function radioRequest(params, context, retry = false) {
+    if (params.mode && params.mode !== 'default' && !(params.similar === true && params.mode === 'SIMILAR')) return failure('UNSUPPORTED');
+    let recent;
+    try { recent = typeof params.recentTrackIds === 'string' ? JSON.parse(params.recentTrackIds) : params.recentTrackIds || []; }
+    catch (_) { return failure('INVALID_RESPONSE'); }
+    if (!Array.isArray(recent) || recent.length > 200 || !recent.every(mid)) return failure('INVALID_RESPONSE');
+    if (params.similar === true) {
+      let seeds;
+      try { seeds = typeof params.seedTrackIds === 'string' ? JSON.parse(params.seedTrackIds) : params.seedTrackIds; }
+      catch (_) { return failure('INVALID_RESPONSE'); }
+      if (!Array.isArray(seeds) || !seeds.length || seeds.length > 200 || !seeds.every(mid)) return failure('INVALID_RESPONSE');
+      const unique = [...new Set(seeds)];
+      // Rotate up to ten entrance songs per request to keep the catalog preflight bounded.
+      const offset = recent.length % unique.length;
+      const selected = unique.slice(offset).concat(unique.slice(0, offset)).slice(0, 10);
+      return recommendationRequest({ seedInfo: moduleCall('music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo',
+        { ctx: 0, client: 1, mids: selected, types: selected.map(() => 0), modify_stamp: selected.map(() => 0) }) },
+        { stage: 'similar-seeds', seeds: unique, selected, recent }, context);
+    }
+    return recommendationRequest({ radio: personalStation(10) }, { stage: 'personal-radio', recent, retry }, context);
+  }
+
+  function podcastRequest(action, params, context) {
+    if (params.kind) return failure('UNSUPPORTED');
+    const window = featurePage(params, action === 'search' ? 30 : 50, 100);
+    if (!window) return failure('INVALID_RESPONSE');
+    const { offset, limit } = window;
+    if (action === 'search') {
+      if (typeof params.query !== 'string' || !params.query.trim() || params.query.length > 1000) return failure('INVALID_RESPONSE');
+      return request('audio', 'music.search.SearchCgiService', 'DoSearchForQQMusicMobile', {
+        query: params.query.trim(), search_type: 15, page_num: Math.floor(offset / limit) + 1, num_per_page: limit,
+        highlight: 0, searchid: '', nqc_flag: 0, page_id: 1, grp: 1,
+      }, { stage: 'podcast-search', offset, limit }, context, true);
+    }
+    if (!mid(params.id)) return failure('NOT_FOUND');
+    if (action === 'podcastProgram') return detail(params.id, 'podcast-episode', context);
+    if (!['podcastDetail', 'podcastPrograms'].includes(action)) return failure('UNSUPPORTED');
+    const albumId = params.id;
+    const modules = { episodes: moduleCall('music.musichallAlbum.AlbumSongList', 'GetAlbumSongList',
+      { albumid: 0, albumMid: albumId, begin: offset, num: limit, order: 2 }) };
+    if (action === 'podcastDetail') modules.show = moduleCall('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMid: albumId });
+    return batch(modules, { stage: 'podcast-album', action, albumId, offset }, context, false);
+  }
+
   function feed(params, context, kind) {
     const state = Object.assign(page(params), { stage: 'feed', feedKind: kind, categoryId: String(params.categoryId || (kind === 'discover' ? '3317' : '')) });
     const nodes = kind === 'discover' ? { categories: moduleCall('music.web_category_svr', 'get_hot_category', { location: 0 }) } : {};
@@ -649,7 +1023,20 @@ import { sha1 } from '@noble/hashes/legacy.js';
       if (!state.categoryId || state.categoryId === 'tracks') nodes.songs = moduleCall('newsong.NewSongServer', 'get_new_song_info', { type: 5 });
       if (!state.categoryId || state.categoryId === 'albums') nodes.albums = moduleCall('newalbum.NewAlbumServer', 'get_new_album_info', { area: 1, start: state.offset, sin: 0, num: state.limit });
       if (state.categoryId === 'charts') nodes.charts = moduleCall('musicToplist.ToplistInfoServer', 'GetAll', {});
+      if (kind === 'discover' && state.categoryId === 'radio') nodes.stations = moduleCall('pf.radiosvr', 'GetRadiolist', { uin: requireAuth(context) ? '0' : account(context).uin });
       if (Object.keys(nodes).length === (kind === 'discover' ? 1 : 0)) return failure('UNSUPPORTED');
+    }
+    if (kind === 'home' && !state.offset && !state.categoryId && !requireAuth(context) && !params.publicOnly) {
+      state.rankMonth = previousRankMonth(Date.now());
+      const frame = recommendationRequest(Object.assign(nodes, {
+        shelf: recommendationShelf(), radio: personalStation(10), recent: recentSongsModule(1),
+        weekRank: rankModule('week'), monthRank: rankModule('month', state.rankMonth),
+        liked: moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss',
+          { disstid: 0, dirid: 201, tag: true, song_begin: 0, song_num: 1, userinfo: true, orderlist: true }),
+        following: followedSingers(0, 3)
+      }), state, context);
+      if (frame.request) frame.request.errorResponse = true;
+      return frame;
     }
     return batch(nodes, state, context, false);
   }
@@ -658,13 +1045,14 @@ import { sha1 } from '@noble/hashes/legacy.js';
     if (operation === 'playlist.create') {
       const title = String(params.title || '').trim(); const desc = String(params.description || '');
       if (!title || title.length > 20 || desc.length > 2000) return failure('UNSUPPORTED');
-      if ((params.privacy !== undefined && params.privacy !== false) || (params.type !== undefined && params.type !== 'NORMAL')) return failure('UNSUPPORTED');
-      return request('mutation', 'music.musicasset.PlaylistBaseWrite', 'AddPlaylist', { dirName: title, dirDesc: desc, dirPicUrl: '', taglist: '', dirShow: 1 }, { stage: 'created', title: title, description: desc, sessionTag: sessionTag(context) }, context, false);
+      if ((params.privacy !== undefined && typeof params.privacy !== 'boolean') || (params.type !== undefined && params.type !== 'NORMAL')) return failure('UNSUPPORTED');
+      return request('mutation', 'music.musicasset.PlaylistBaseWrite', 'AddPlaylist', { dirName: title, dirDesc: desc, dirPicUrl: '', taglist: '', dirShow: params.privacy ? 2 : 1 }, { stage: 'created', title: title, description: desc, sessionTag: sessionTag(context) }, context, false);
     }
     if (operation === 'track.like') return detail(params.trackId, 'like-detail', context, { liked: params.liked === true, sessionTag: sessionTag(context) });
     if (!/^\d{1,16}$/.test(String(params.playlistId || ''))) return failure('UNSUPPORTED');
     if (operation === 'playlist.update' && ((params.title !== undefined && (!String(params.title).trim() || String(params.title).trim().length > 20)) || String(params.description || '').length > 2000)) return failure('UNSUPPORTED');
-    if (/Tracks$/.test(operation) && (!Array.isArray(params.trackIds) || params.trackIds.length < 1 || params.trackIds.length > 30 || params.trackIds.some(function (id) { return !mid(id); }))) return failure('UNSUPPORTED');
+    if (/Tracks$/.test(operation) && (!Array.isArray(params.trackIds) || params.trackIds.length < 1 ||
+        params.trackIds.length > (operation === 'playlist.reorderTracks' ? 1000 : 30) || !params.trackIds.every(mid))) return failure('UNSUPPORTED');
     if (!positiveId(String(params.playlistId))) return failure('UNSUPPORTED');
     return beginOwnerProof({ ownerPurpose: 'mutation', mutation: operation, params: params, playlistId: String(params.playlistId) }, context);
   }
@@ -721,7 +1109,35 @@ import { sha1 } from '@noble/hashes/legacy.js';
     }
     return { result: { items: Array.from(items.values()) } };
   }
+  const socialFeatures = createSocialFeatures({ request, requestAndroid, detail, profile, profileOwner, cgi, requireAuth,
+    sessionTag, account, appCredential, collection, mid, positiveId, text, image, playlist, profileFavorite, membershipBadge,
+    relationRequest: recommendationRequest, node, artist });
+  function linkResult(type, contentId) {
+    return { result: { contentRef: { providerId: 'qqmusic', type, contentId } } };
+  }
+  function resolveMusicLink(url, context, allowShort) {
+    const link = musicLink(url);
+    if (!link) return { result: null };
+    if (link.short) return allowShort ? { request: { url: link.short, method: 'GET', includeFinalUrl: true },
+      state: { stage: 'short-link' } } : { result: null };
+    if (link.type === 'playlist' || !/^\d+$/.test(link.id)) return linkResult(link.type, link.id);
+    const state = { stage: 'link-detail', type: link.type, id: link.id };
+    if (link.type === 'track') return request('detail', 'music.pf_song_detail_svr', 'get_song_detail_yqq', { song_id: Number(link.id) }, state, context, false);
+    if (link.type === 'artist') return request('detail', 'musichall.song_list_server', 'GetSingerSongList',
+      { singerId: Number(link.id), order: 1, begin: 0, num: 1 }, state, context, false);
+    if (link.type === 'album') return request('detail', 'music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumId: Number(link.id) }, state, context, false);
+    return { result: null };
+  }
   const operations = {
+    'links.resolve': (params, context) => resolveMusicLink(params.url, context, true),
+    'catalog.tracks': function (params, context) {
+      const ids = params.trackIds;
+      if (!Array.isArray(ids) || ids.length > 100 || !ids.every(mid)) return failure('INVALID_RESPONSE');
+      if (!ids.length) return { result: [] };
+      return request('tracks', 'music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo',
+        { ctx: 0, client: 1, mids: ids, types: ids.map(() => 0), modify_stamp: ids.map(() => 0) },
+        { stage: 'batch-tracks', ids }, context, false);
+    },
     'feed.home': function (params, context) { return feed(params, context, 'home'); }, 'feed.discover': function (params, context) { return feed(params, context, 'discover'); },
     'catalog.search': function (params, context) {
       const state = Object.assign(page(params), { stage: 'search', type: params.type || 'track', typed: Number(context.apiVersion) >= 2, query: String(params.query || '').trim() });
@@ -751,14 +1167,30 @@ import { sha1 } from '@noble/hashes/legacy.js';
     'playlist.get': function (params, context) { return playlistRequest(params, 'playlist.get', context); },
     'playlist.tracks': function (params, context) { return playlistRequest(params, 'playlist.tracks', context); },
     'album.get': function (params, context) {
-      return mid(params.albumId) ? request('album', 'music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMid: params.albumId }, { stage: 'album.get', id: params.albumId }, context, false) : failure('NOT_FOUND');
+      const id = params.albumId;
+      if (!mid(id)) return failure('NOT_FOUND');
+      const metadataLimit = snapshotLimit(params, 30);
+      const state = { stage: 'album.get', id, metadataLimit };
+      if (metadataLimit) return batch({
+        album: moduleCall('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMid: id }),
+        albumTracks: moduleCall('music.musichallAlbum.AlbumSongList', 'GetAlbumSongList',
+          { albumid: 0, albumMid: id, begin: 0, num: snapshotPageSize, order: 2 }),
+      }, state, context, false);
+      return request('album', 'music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMid: id }, state, context, false);
     },
     'album.tracks': function (params, context) {
       const state = Object.assign(page(params), { stage: 'album.tracks', id: params.albumId });
       return mid(params.albumId) ? request('albumTracks', 'music.musichallAlbum.AlbumSongList', 'GetAlbumSongList', { albumid: 0, albumMid: params.albumId, begin: state.offset, num: state.limit, order: 2 }, state, context, false) : failure('NOT_FOUND');
     },
     'artist.get': function (params, context) {
-      return mid(params.artistId) ? request('artist', 'music.musichallSinger.SingerInfoInter', 'GetSingerDetail', { singer_mids: [params.artistId], ex_singer: 1, wiki_singer: 1, group_singer: 0, pic: 1, photos: 0 }, { stage: 'artist.get', id: params.artistId }, context, false) : failure('NOT_FOUND');
+      const id = params.artistId;
+      if (!mid(id)) return failure('NOT_FOUND');
+      return batch({
+        artist: moduleCall('music.musichallSinger.SingerInfoInter', 'GetSingerDetail', { singer_mids: [id], ex_singer: 1, wiki_singer: 1, group_singer: 0, pic: 1, photos: 0 }),
+        artistTracks: moduleCall('musichall.song_list_server', 'GetSingerSongList', { singerMid: id, order: 1, begin: 0, num: 1 }),
+        artistAlbums: moduleCall('music.musichallAlbum.AlbumListServer', 'GetAlbumList', { singerMid: id, order: 0, begin: 0, num: 1, songNumTag: 0, singerID: 0 }),
+        videos: moduleCall('MvService.MvInfoProServer', 'GetSingerMvList', { singermid: id, order: 0, count: 1, start: 0 }),
+      }, { stage: 'artist.get', id }, context, false);
     },
     'artist.tracks': function (params, context) {
       const state = Object.assign(page(params), { stage: 'artist.tracks', id: params.artistId });
@@ -784,6 +1216,73 @@ import { sha1 } from '@noble/hashes/legacy.js';
     'collection.saved': function (params, context) { return collection(params, context, false); },
     'collection.save': function (params, context) { return collection(params, context, true); },
     'feature.invoke': function (params, context) {
+      if (params.feature === 'discovery') {
+        const modules = discoveryModules(params.action, page(params.parameters || {}).limit || 12);
+        if (modules) return batch(modules, { stage: 'catalog-discovery', action: params.action }, context, false);
+      }
+      if (params.feature === 'social' && params.action === 'songWiki') {
+        return detail(params.parameters?.songId, 'wiki-detail', context);
+      }
+      const social = socialFeatures.invoke(params, context); if (social) return social;
+      const input = params.parameters || {};
+      if (params.feature === 'playback' && params.action === 'alternateVersion') return alternateVersions(input.trackId, context);
+      if (params.feature === 'cloud' && params.action === 'cloudSongs') {
+        const denied = requireAuth(context); if (denied) return denied;
+        const window = featurePage(input, 30, 200);
+        if (!window) return failure('INVALID_RESPONSE');
+        return recommendationRequest({ files: moduleCall('music.WeiyunMusic.WeiyunMusicRead', 'GetMatchAudio',
+          { uin: account(context).uin, file_id: '', page_no: Math.floor(window.offset / cloudPageSize) + 1, page_size: cloudPageSize }) },
+          { stage: 'cloud-files', ...window }, context);
+      }
+      if (params.feature === 'podcasts') return podcastRequest(params.action, input, context);
+      if (params.feature === 'discovery' && params.action === 'stationTracks') {
+        if (!positiveId(input.id) || Number(input.id) === 99) return failure('INVALID_RESPONSE');
+        const id = Number(input.id);
+        return request('station', 'pf.radiosvr', 'GetRadiosonglist', { id, firstplay: 0, num: 9 },
+          { stage: 'station-tracks', id }, context, false);
+      }
+      if (params.feature === 'stats' && params.action === 'userPlayRecordPeriods') return { result: ['week', 'month'] };
+      if (params.feature === 'stats' && ['userPlayRecords', 'userPlayRecordPage'].includes(params.action)) {
+        const denied = requireAuth(context); if (denied) return denied;
+        const period = input.period || (input.allTime ? 'allTime' : 'week');
+        if (!rankModule(period) || input.allTime === true) return failure('UNSUPPORTED');
+        if (typeof input.userId !== 'string' || !input.userId.startsWith('enc:') || input.userId.length > 260) return failure('NOT_FOUND');
+        const date = input.date ?? '';
+        if (!rankModule(period, date)) return failure('INVALID_RESPONSE');
+        const state = { userId: input.userId, period, date, withDates: params.action === 'userPlayRecordPage' };
+        if (context.account?.userId) {
+          if (context.account.userId !== input.userId) return failure('PERMISSION_DENIED');
+          return userRank(state, context);
+        }
+        return profile({ ...state, stage: 'rank-owner' }, context);
+      }
+      if (params.feature === 'stats' && params.action === 'listeningStatsReport') {
+        const plan = listeningReportPlan(input, Date.now());
+        return plan.error ? plan : recommendationRequest(plan.modules, plan.state, context);
+      }
+      if (params.feature === 'stats' && params.action === 'recentSongs') {
+        const denied = requireAuth(context); if (denied) return denied;
+        const requested = params.parameters?.limit;
+        const limit = Number.isInteger(requested) ? Math.max(1, Math.min(100, requested)) : 100;
+        const recent = recentSongsModule(limit);
+        return request('recent', recent.module, recent.method, recent.param,
+          { stage: 'recent-songs', limit, sessionTag: sessionTag(context) }, context, false);
+      }
+      if (params.feature === 'history' && params.action === 'recordPlaybackDuration') {
+        const denied = requireAuth(context); if (denied) return denied;
+        const { songId, playedDurationMs, endedAtMs } = params.parameters || {};
+        if (!Number.isSafeInteger(playedDurationMs) || playedDurationMs < 0 ||
+            !Number.isSafeInteger(endedAtMs) || endedAtMs < 1000) return failure('INVALID_RESPONSE');
+        const playedSeconds = Math.floor(playedDurationMs / 1000);
+        if (playedSeconds === 0) return { result: false };
+        return detail(songId, 'history-track', context, {
+          playedSeconds, endedAt: Math.floor(endedAtMs / 1000), sessionTag: sessionTag(context)
+        });
+      }
+      if (params.feature === 'discovery' && params.action === 'dailySongs') {
+        return recommendationRequest({ shelf: recommendationShelf() }, { stage: 'daily-shelf' }, context);
+      }
+      if (params.feature === 'discovery' && params.action === 'personalRadio') return radioRequest(params.parameters || {}, context);
       if (params.feature === 'discovery' && params.action === 'searchSuggestions') return searchSuggestions(params.parameters || {});
       return loginFeature(params, context);
     }
@@ -791,10 +1290,14 @@ import { sha1 } from '@noble/hashes/legacy.js';
   ['library.likedTracks', 'library.createdPlaylists', 'library.savedPlaylists', 'library.savedAlbums', 'library.followedArtists'].forEach(function (operation) {
     operations[operation] = function (params, context) { return library(operation, params, context); };
   });
-  ['track.like', 'playlist.create', 'playlist.update', 'playlist.delete', 'playlist.addTracks', 'playlist.removeTracks'].forEach(function (operation) {
+  ['track.like', 'playlist.create', 'playlist.update', 'playlist.delete', 'playlist.addTracks', 'playlist.removeTracks', 'playlist.reorderTracks'].forEach(function (operation) {
     operations[operation] = function (params, context) { return mutation(params, context, operation); };
   });
   operations.onResponse = function (operation, response, state, context) {
+    if (state.stage === 'short-link') {
+      if (response.status < 200 || response.status >= 300) return { result: null };
+      return resolveMusicLink(response.finalUrl, context, false);
+    }
     if (state.androidPending) {
       if (state.sessionTag && state.sessionTag !== sessionTag(context)) return authError(context);
       const data = readResponse(response, state.key, context, false, false);
@@ -806,6 +1309,15 @@ import { sha1 } from '@noble/hashes/legacy.js';
       const pending = state.androidPending;
       delete state.androidPending;
       return requestAndroid(pending.module, pending.method, pending.param, state, context, pending.credential, pending.commOverrides);
+    }
+    if (state.stage === 'import-cookie-profile') {
+      if (operation !== 'feature.invoke' || state.previousSessionTag !== sessionTag(context)) return failure('AUTH_EXPIRED');
+      const candidate = importedCookieContext(context, state.cookie);
+      const data = readResponse(response, state.key, candidate, false, state.ag1);
+      if (data.error) return data;
+      const owner = profileOwner(data, candidate, state);
+      if (!owner || typeof data.creator?.nick !== 'string' || !data.creator.nick.trim()) return failure('INVALID_RESPONSE');
+      return finish({ authenticated: true, accountId: 'enc:' + owner.encryptedUin }, { protocolStorage: candidate.storage, guid: state.guid });
     }
     if (state.stage === 'app-login-profile') {
       if (operation !== 'feature.invoke' || state.previousSessionTag !== sessionTag(context)) return failure('AUTH_EXPIRED');
@@ -820,13 +1332,29 @@ import { sha1 } from '@noble/hashes/legacy.js';
       return finish({ authenticated: true, accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) }, state);
     }
     if (state.sessionTag && state.sessionTag !== sessionTag(context)) return authError(context);
+    if (state.stage === 'history-listening') {
+      if (state.cloudError) return failure(state.cloudError);
+      return response.status >= 200 && response.status < 300 ? { result: true } : failure('NETWORK');
+    }
     const data = readResponse(response, state.key, context, state.allowEmpty, state.ag1);
+    if (state.stage?.startsWith('social-')) return socialFeatures.response(data, state, context);
+    if (state.stage === 'history-cloud') {
+      const rejected = data.error ? data : statusError(statusCode(data.ret), context);
+      if (rejected && ['AUTH_EXPIRED', 'AUTH_REQUIRED'].includes(rejected.error)) return rejected;
+      state.stage = 'history-listening';
+      if (rejected) state.cloudError = rejected.error;
+      return { request: listeningRequest(state, account(context).uin), state };
+    }
     if (state.stage === 'account-membership') {
       const membership = membershipBadge(data.infoMap?.[account(context).uin]);
       if (membership) state.profile.membership = membership;
       return finish(state.profile, state);
     }
     if (data.error) {
+      if (state.stage === 'song-wiki' && state.attributes.length) return songWiki(state, () => ({}), v => track(v, context), image, text);
+      if (state.stage === 'feed' && state.sessionTag && state.feedKind === 'home') {
+        return feed({ offset: state.offset, limit: state.limit, publicOnly: true }, context, 'home');
+      }
       if (state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (state.stage === 'suggestions') return fallbackSuggestions(state, context);
       if (state.stage === 'album.tracks' && state.albumMetadata) return finish(state.albumMetadata, state);
@@ -834,6 +1362,127 @@ import { sha1 } from '@noble/hashes/legacy.js';
         const fallback = searchFallback(state, context); if (fallback) return fallback;
       }
       return state.ownerPurpose === 'read' ? finish(state.readonlyPlaylist, state) : data;
+    }
+    if (state.stage === 'alternate-list') return checkAlternateVersions(data, state, context);
+    if (state.stage === 'alternate-keys') return playableAlternate(data, state, context);
+    if (state.stage === 'cloud-files') {
+      const files = node(data, 'files', context);
+      if (files.error) return files;
+      if (files.code !== undefined) {
+        const error = statusError(statusCode(files.code), context); if (error) return error;
+      }
+      return cloudPage(files, state, raw => track(raw, { apiVersion: 2 }),
+        id => 'cloud:' + Array.from(sha1(utf8Bytes(id)), b => b.toString(16).padStart(2, '0')).join(''), decodeBase64);
+    }
+    if (state.stage === 'station-tracks') {
+      if (data.id != null && Number(data.id) !== state.id || !Array.isArray(data.track_list)) return failure('INVALID_RESPONSE');
+      const tracks = distinctTracks(data.track_list, row => track(row, context), 9);
+      return tracks.length ? { result: { tracks } } : failure('UNAVAILABLE');
+    }
+    if (state.stage === 'podcast-search') {
+      const error = statusError(statusCode(data.code), context); if (error) return error;
+      const rows = data.body?.item_audio;
+      const totalCount = statusCode(data.meta?.sum);
+      if (totalCount == null || totalCount < 0 || !Array.isArray(rows) && !(rows == null && totalCount === 0)) return failure('INVALID_RESPONSE');
+      const window = (rows || []).slice(state.offset % state.limit);
+      const podcasts = window.map(raw => podcastFromAlbum(raw, album)).filter(Boolean);
+      return { result: { podcasts, totalCount, fetchedCount: window.length, hasMore: window.length > 0 && state.offset + window.length < totalCount } };
+    }
+    if (state.stage === 'podcast-album') {
+      const episodes = node(data, 'episodes', context);
+      if (episodes.error) return episodes;
+      const totalCount = statusCode(episodes.totalNum);
+      if (episodes.albumMid !== state.albumId || !Array.isArray(episodes.songList) || totalCount == null || totalCount < 0) return failure('INVALID_RESPONSE');
+      const programs = episodes.songList.map(row => podcastProgram(row, state.albumId, raw => track(raw, { apiVersion: 2 }))).filter(Boolean);
+      const fetchedCount = episodes.songList.length;
+      const nextOffset = state.offset + fetchedCount;
+      const result = { programs, totalCount, fetchedCount, nextOffset, hasMore: fetchedCount > 0 && nextOffset < totalCount };
+      if (state.action === 'podcastDetail') {
+        const info = node(data, 'show', context);
+        if (info.error) return info;
+        const podcast = podcastFromAlbum({ ...info.basicInfo, singer: info.singer?.singerList, totalNum: totalCount }, album);
+        if (!podcast || podcast.id !== state.albumId) return failure('NOT_FOUND');
+        result.podcast = podcast;
+      }
+      return { result };
+    }
+    if (state.stage === 'podcast-episode') {
+      const song = data.track_info;
+      if (song?.mid !== state.trackId || !mid(song.album?.mid)) return failure('NOT_FOUND');
+      const episode = podcastProgram({ songInfo: song }, song.album.mid, raw => track(raw, { apiVersion: 2 }));
+      return episode ? { result: episode } : failure('INVALID_RESPONSE');
+    }
+    if (state.stage === 'rank-owner') {
+      const owner = profileOwner(data, context, state);
+      if (!owner || 'enc:' + owner.encryptedUin !== state.userId) return failure('PERMISSION_DENIED');
+      return userRank(state, context);
+    }
+    if (state.stage === 'user-play-records') {
+      const dataRow = node(data, 'rank', context);
+      if (dataRow.error) return dataRow;
+      const tracks = rankTrackRows(dataRow);
+      if (!tracks) return failure('INVALID_RESPONSE');
+      const rows = (dataRow.rank || []).slice(0, 1000);
+      const counts = new Map(rows.map(row => [row.track.mid, row.listenCnt]));
+      const songs = recentSongs(rows, 1000, value => track(value, { apiVersion: 2 }));
+      if (rows.length && !songs.length) return failure('INVALID_RESPONSE');
+      const records = songs.map(song => ({ song, playCount: counts.get(song.id) }));
+      if (!state.withDates) return { result: records };
+      const dates = node(data, 'dates', context);
+      if (dates.error) return dates;
+      const availableDates = rankDates(dates, state.period);
+      if (!availableDates) return failure('INVALID_RESPONSE');
+      const date = state.date || availableDates[0];
+      if (!availableDates.includes(date)) return failure('UNAVAILABLE');
+      return { result: { records, date, availableDates } };
+    }
+    if (state.stage === 'listening-report') return listeningReport(state, key => node(data, key, context));
+    if (state.stage === 'catalog-discovery') return discoveryResult(state.action, key => node(data, key, context), playlist, chart);
+    if (state.stage === 'wiki-detail') {
+      if (data.track_info?.mid !== state.trackId || !positiveId(data.track_info.id)) return failure('NOT_FOUND');
+      const frame = batch(wikiModules(Number(data.track_info.id)), { stage: 'song-wiki', trackId: state.trackId,
+        attributes: wikiAttributes(data.info, text) }, context, false);
+      if (frame.request) frame.request.errorResponse = true;
+      return frame;
+    }
+    if (state.stage === 'song-wiki') return songWiki(state, key => node(data, key, context), v => track(v, context), image, text);
+    if (state.stage === 'similar-seeds') {
+      const seedInfo = node(data, 'seedInfo', context);
+      if (seedInfo.error) return seedInfo;
+      if (!Array.isArray(seedInfo.tracks)) return failure('INVALID_RESPONSE');
+      const seeds = seedInfo.tracks.filter(v => state.selected.includes(v?.mid) && positiveId(v.id)).map(v => Number(v.id));
+      if (!seeds.length) return failure('NOT_FOUND');
+      const page = 1 + Math.floor(state.recent.length / 10);
+      return recommendationRequest({ radar: radarModule(seeds, page) }, { stage: 'similar-radar', seeds, exclude: state.seeds.concat(state.recent), page }, context);
+    }
+    if (state.stage === 'similar-radar') {
+      const radar = node(data, 'radar', context);
+      if (radar.error) return radar;
+      if (!Array.isArray(radar.VecSongs) || !Array.isArray(radar.BaseSongIds)) return failure('INVALID_RESPONSE');
+      if (!radar.BaseSongIds.some(id => state.seeds.includes(Number(id)))) return failure('UNAVAILABLE');
+      const tracks = distinctTracks(radar.VecSongs, v => track(v?.Track, context), 10, state.exclude);
+      if (!tracks.length && !state.retry && radar.HasMore === true) {
+        return recommendationRequest({ radar: radarModule(state.seeds, state.page + 1) }, { ...state, retry: true }, context);
+      }
+      return tracks.length ? { result: { tracks } } : failure('UNAVAILABLE');
+    }
+    if (state.stage === 'recent-songs') {
+      const error = statusError(statusCode(data.code), context); if (error) return error;
+      const rows = data.data?.songList;
+      return Array.isArray(rows) ? { result: recentSongs(rows, state.limit, raw => track(raw, { apiVersion: 2 })) } : failure('INVALID_RESPONSE');
+    }
+    if (state.stage === 'history-track') {
+      const song = data.track_info;
+      if (song?.mid !== state.trackId || !positiveId(song.id)) return failure('INVALID_RESPONSE');
+      state.numericSongId = positiveId(song.id);
+      state.webType = song.type === 0 ? 3 : 1;
+      const entry = { id: state.numericSongId, type: 2, lastTime: state.endedAt,
+        listenCnt: 1, auxillaryID: positiveId(song.album?.id) || '0' };
+      state.stage = 'history-cloud';
+      const cloud = request('history', 'music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [entry] },
+        state, context, false);
+      if (cloud.request) cloud.request.errorResponse = true;
+      return cloud;
     }
     if (state.stage === 'app-login-qr') {
       if (operation !== 'feature.invoke' || !qrCodeId(data.qrcodeID) || typeof data.qrcode !== 'string') return failure('INVALID_RESPONSE');
@@ -899,9 +1548,58 @@ import { sha1 } from '@noble/hashes/legacy.js';
       if (hasMore) result.nextCursor = String(next);
       return finish(result, state);
     }
+    if (state.stage === 'personal-playlist') return personalPlaylistResult(data, state, context);
+    if (state.stage === 'daily-shelf') {
+      const shelf = node(data, 'shelf', context);
+      if (shelf.error) return shelf;
+      const { daily } = dailyCardAndPlaylists(shelf, 0, playlist);
+      if (!daily) return failure('UNAVAILABLE');
+      return recommendationRequest({ daily: moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss',
+        { disstid: Number(daily.id), dirid: 0, song_begin: 0, song_num: 30, tag: 1 }) },
+        { stage: 'daily-tracks', playlistId: String(daily.id) }, context);
+    }
+    if (state.stage === 'daily-tracks') {
+      const detail = node(data, 'daily', context);
+      if (detail.error) return detail;
+      if (!Array.isArray(detail.songlist) || detail.dirinfo?.id != null && String(detail.dirinfo.id) !== state.playlistId) {
+        return failure('INVALID_RESPONSE');
+      }
+      const tracks = distinctTracks(detail.songlist, row => track(row, context), 30);
+      return tracks.length ? { result: { title: '每日30首', creatorName: 'QQ 音乐', tracks } } : failure('UNAVAILABLE');
+    }
+    if (state.stage === 'personal-radio') {
+      const radio = node(data, 'radio', context);
+      if (radio.error) return radio;
+      if (!Array.isArray(radio.tracks) || radio.id != null && Number(radio.id) !== 99) return failure('INVALID_RESPONSE');
+      const tracks = distinctTracks(radio.tracks, row => track(row, context), 10, state.recent);
+      if (!tracks.length && state.recent.length && radio.tracks.length && !state.retry) {
+        return radioRequest({ recentTrackIds: state.recent }, context, true);
+      }
+      return tracks.length ? { result: { tracks } } : failure('UNAVAILABLE');
+    }
     if (state.stage === 'feed') {
-      const sections = []; const errors = [];
+      let sections = []; const errors = [];
+      if (state.feedKind === 'home' && state.sessionTag) {
+        const shelf = node(data, 'shelf', context), station = node(data, 'radio', context);
+        const hasRank = key => rankTrackRows(node(data, key, context))?.some(row => mid(row.mid) && (row.title || row.name));
+        const ranks = { week: hasRank('weekRank'), month: state.rankMonth === previousRankMonth(data.ts) && hasRank('monthRank') ? state.rankMonth : '' };
+        const { daily, playlists, personal } = dailyCardAndPlaylists(shelf, state.limit, playlist, personalPlaylistOwner(context), ranks);
+        const radio = station.id == null || Number(station.id) === 99
+          ? distinctTracks(station.tracks, row => track(row, context), state.limit) : [];
+        const history = node(data, 'recent', context);
+        const recent = statusCode(history.code) === 0 && Array.isArray(history.data?.songList)
+          ? track(history.data.songList[0]?.track, context) : null;
+        // The shelf can silently serve anonymous playlists; its daily list and station 99 require a user.
+        sections = personalHomeSections(daily, radio, daily || radio.length ? playlists : [], recent, image, personal, accountHomeCards(data, context));
+      }
       const categories = state.feedKind === 'discover' ? [{ id: '3317', title: '官方歌单' }, { id: 'charts', title: '排行榜' }, { id: 'tracks', title: '新歌' }, { id: 'albums', title: '新碟' }] : [];
+      if (state.feedKind === 'discover') categories.push({ id: 'radio', title: '电台' });
+      if (state.categoryId === 'radio') {
+        const stations = node(data, 'stations', context);
+        if (stations.error) return stations;
+        sections = radioSections(stations.radio_list, image, !requireAuth(context));
+        if (!sections) return failure('INVALID_RESPONSE');
+      }
       const categoryData = node(data, 'categories', context);
       if (state.feedKind === 'discover' && !categoryData.error) (categoryData.category || []).forEach(function (group) { (group.items || []).forEach(function (value) { if (!categories.some(function (entry) { return entry.id === String(value.item_id); })) categories.push({ id: String(value.item_id), title: text(value.item_name) }); }); });
       let more = false;
@@ -912,12 +1610,15 @@ import { sha1 } from '@noble/hashes/legacy.js';
       ['recommend', 'songs', 'albums', 'charts', 'category'].forEach(function (key) {
         if (!data[key]) return;
         const value = node(data, key, context); if (value.error) { errors.push(value); return; }
-        if (key === 'recommend') { section(key, '为你推荐', state.feedKind === 'home' ? 'hero' : 'playlists', (value.List || []).map(function (entry) { return ((entry.Playlist || {}).basic); }).filter(Boolean), playlist, 'playlist'); more = more || value.HasMore === true; }
+        if (key === 'recommend' && !sections.some(value => value.id === 'taste-playlists')) { section(key, '歌单推荐', state.feedKind === 'home' && !sections.length ? 'hero' : 'playlists', (value.List || []).map(function (entry) { return ((entry.Playlist || {}).basic); }).filter(Boolean), playlist, 'playlist'); more = more || value.HasMore === true; }
         if (key === 'songs') { const rows = value.songlist || []; section(key, '新歌', 'tracks', rows.slice(state.offset, state.offset + state.limit), function (song) { return track(song, context); }, 'track'); more = more || state.offset + state.limit < rows.length; }
         if (key === 'albums') { section(key, '新碟', 'albums', value.albums || [], album, 'album'); more = more || state.offset + state.limit < Number(value.total); }
         if (key === 'charts') { const rows = []; (value.group || []).forEach(function (group) { rows.push.apply(rows, group.toplist || []); }); section(key, '排行榜', 'playlists', rows.slice(state.offset, state.offset + state.limit), chart, 'playlist'); more = more || state.offset + state.limit < rows.length; }
         if (key === 'category') { section(key, (categories.find(function (entry) { return entry.id === state.categoryId; }) || {}).title || '歌单', 'playlists', value.v_playlist || [], playlist, 'playlist'); more = more || state.offset + state.limit < Number(value.total); }
       });
+      if (!sections.length && state.feedKind === 'home' && state.sessionTag) {
+        return feed({ offset: state.offset, limit: state.limit, publicOnly: true }, context, 'home');
+      }
       if (!sections.length && errors.length) return errors[0];
       // Home is a complete recommendation preview; Discover owns catalog pagination.
       const hasMore = state.feedKind === 'discover' && more;
@@ -926,41 +1627,96 @@ import { sha1 } from '@noble/hashes/legacy.js';
       return finish(result, state);
     }
     if (state.stage === 'detail') { const result = track(data.track_info, context); return result && result.trackId === state.trackId ? finish(result, state) : failure('NOT_FOUND'); }
+    if (state.stage === 'batch-tracks') {
+      if (!Array.isArray(data.tracks)) return failure('INVALID_RESPONSE');
+      const byId = new Map();
+      for (const row of data.tracks) {
+        const projected = track(row, context);
+        if (projected) byId.set(projected.trackId, projected);
+      }
+      return { result: state.ids.map(id => byId.get(id)).filter(Boolean) };
+    }
+    if (state.stage === 'link-detail') {
+      if (state.type === 'artist') {
+        const artist = data.songList?.[0]?.songInfo?.singer?.find(s => String(s?.id) === state.id && s.mid === data.singerMid);
+        return mid(artist?.mid) ? linkResult('artist', artist.mid) : { result: null };
+      }
+      const row = state.type === 'track' ? data.track_info : data.basicInfo;
+      const id = state.type === 'track' ? row?.id : row?.albumID;
+      const result = state.type === 'track' ? row?.mid : row?.albumMid;
+      return String(id) === state.id && mid(result) ? linkResult(state.type, result) : { result: null };
+    }
     if (state.stage === 'lyrics-detail' || state.stage === 'playback-detail' || state.stage === 'playback-qualities' || state.stage === 'like-detail') {
       const song = state.playbackCatalog ? (Array.isArray(data.tracks) && data.tracks.find(function (track) { return object(track) && track.mid === state.trackId; })) : data.track_info;
       if (!song && state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (!song || song.mid !== state.trackId) return failure('NOT_FOUND');
-      if (state.stage === 'lyrics-detail') return request('lyric', 'music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', { songMID: song.mid, songID: song.id, qrc: 0, qrc_t: 0, trans: 1, roma: 0, crypt: 0 }, { stage: 'lyrics', trackId: song.mid, guid: state.guid }, context, false);
+      if (state.stage === 'lyrics-detail') {
+        const param = { songMID: song.mid, songID: song.id, qrc_t: 0, trans: 1, roma: 1, crypt: 0 };
+        return batch({
+          lyric: moduleCall('music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', { ...param, qrc: 0 }),
+          words: moduleCall('music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', { ...param, qrc: 1 })
+        }, { stage: 'lyrics', trackId: song.mid, songId: song.id, guid: state.guid }, context, false);
+      }
       if (state.stage === 'like-detail' && !(Number(song.id) > 0)) return failure('NOT_FOUND');
       if (state.stage === 'like-detail') return request('mutation', 'music.musicasset.PlaylistDetailWrite', state.liked ? 'AddSonglist' : 'DelSonglist', { dirId: 201, v_songInfo: [{ songType: Number(song.type) || 0, songId: song.id }] }, { stage: 'mutation', mutationSchema: 'code-only', allowEmpty: true, guid: state.guid, sessionTag: state.sessionTag, verifyTrackId: state.trackId, expectedLiked: state.liked }, context, false);
       if (state.stage === 'playback-qualities') return finish(playbackQualities(object(song.file) ? song.file : {}, state.playbackCatalog), state);
       return playbackRequest(song, state, context);
     }
-    if (state.stage === 'lyrics') { const lyric = decodeBase64(data.lyric); return finish(lyric ? { text: lyric, translation: decodeBase64(data.trans) || undefined } : null, state); }
+    if (state.stage === 'lyrics') {
+      const line = node(data, 'lyric', context);
+      if (line.error) return line;
+      if (line.songID != null && String(line.songID) !== String(state.songId)) return failure('INVALID_RESPONSE');
+      const lyric = decodeBase64(line.lyric);
+      if (!lyric) return { result: null };
+      const words = node(data, 'words', context);
+      const wordsMatch = String(words.songID) === String(state.songId) && Number(words.qrc_t) > 0 && encodedLyric(words.lyric);
+      return lyricFrame(lyric, decodeBase64(line.trans), wordsMatch ? words.lyric : null, line.roma, state);
+    }
     if (state.stage === 'playback') return resource(data, state, context);
     if (state.stage === 'playback-cdn') {
       if (data.retcode !== undefined && statusCode(data.retcode) !== 0) return failure('UNAVAILABLE');
-      return resource(Object.assign({}, state.playbackData, { sip: data.sip }), state, context);
+      const resolved = resource(Object.assign({}, state.playbackData, { sip: data.sip }), state, context);
+      return state.alternate && resolved.result ? { result: state.alternate } : resolved;
     }
     if (state.stage === 'playlist.get' || state.stage === 'playlist.tracks') {
       if (Number(data.code)) return failure('UNAVAILABLE');
       if (state.stage === 'playlist.get') {
         const result = state.chart ? chart(data.data) : playlist(data.dirinfo);
         if (!result || result.playlistId !== state.playlistId) return failure('NOT_FOUND');
+        const rows = state.chart ? data.songInfoList : data.songlist;
+        const total = statusCode(state.chart ? data.data?.totalNum : data.total_song_num);
+        if (result.trackCount === undefined && total !== null && total >= 0) result.trackCount = total;
+        if (!Number(data.hasmore)) attachSnapshot(result, rows, total, state.metadataLimit, context);
+        if (!state.chart) result.supportsComments = true;
         if (!state.chart && Number(data.dirinfo.owndir) === 1 && !requireAuth(context)) return beginOwnerProof({
           ownerPurpose: 'read', playlistId: state.playlistId, readonlyPlaylist: result, metadata: data.dirinfo, guid: state.guid,
         }, context);
         return finish(result, state);
       }
+      const returnedId = state.chart ? data.data?.topId : data.dirinfo?.id;
+      const expectedId = state.chart ? state.playlistId.slice('chart:'.length) : state.playlistId;
+      if (returnedId != null && positiveId(returnedId) !== expectedId) return failure('INVALID_RESPONSE');
       const rows = state.chart ? data.songInfoList : data.songlist;
       if (!Array.isArray(rows)) return failure('INVALID_RESPONSE');
       return paged(rows.map(function (value) { return track(value, context); }).filter(Boolean), state, state.chart ? (data.data || {}).totalNum : data.total_song_num, undefined, rows.length);
     }
     if (state.stage === 'album.get') {
-      const result = album(Object.assign({}, data.basicInfo, { singer: (data.singer || {}).singerList || [] }));
+      const info = state.metadataLimit ? node(data, 'album', context) : data;
+      if (info.error) return info;
+      const result = album(Object.assign({}, info.basicInfo, { singer: (info.singer || {}).singerList || [] }));
       if (!result || result.albumId !== state.id) return failure('NOT_FOUND');
-      const total = albumTrackCount(data);
+      result.supportsComments = Boolean(positiveId(info.basicInfo.albumID));
+      const total = albumTrackCount(info);
       if (result.trackCount === undefined && total !== null) result.trackCount = total;
+      if (state.metadataLimit) {
+        const songs = node(data, 'albumTracks', context);
+        if (songs.albumMid === state.id && (songs.curBegin == null || songs.curBegin === 0)) {
+          const count = albumTrackCount(songs);
+          if (result.trackCount === undefined && count !== null) result.trackCount = count;
+          attachSnapshot(result, Array.isArray(songs.songList) && songs.songList.map(row => row?.songInfo), count, state.metadataLimit, context);
+        }
+        return finish(result, state);
+      }
       if (result.trackCount !== undefined) return finish(result, state);
       const countRequest = request('albumTracks', 'music.musichallAlbum.AlbumSongList', 'GetAlbumSongList',
         { albumid: 0, albumMid: state.id, begin: 0, num: 1, order: 2 },
@@ -975,15 +1731,23 @@ import { sha1 } from '@noble/hashes/legacy.js';
       return finish(state.albumMetadata, state);
     }
     if (state.stage === 'artist.get') {
-      const result = (data.singer_list || []).map(artist).find(function (value) { return value && value.artistId === state.id; });
+      const info = node(data, 'artist', context);
+      if (info.error) return info;
+      const result = (Array.isArray(info.singer_list) ? info.singer_list : []).map(artist).find(value => value?.artistId === state.id);
+      if (result) for (const [module, field, key] of [['artistTracks', 'totalNum', 'trackCount'], ['artistAlbums', 'total', 'albumCount'], ['videos', 'total', 'musicVideoCount']]) {
+        const dataRow = node(data, module, context);
+        const count = statusCode(dataRow[field]);
+        if (count !== null && count >= 0 && count <= 2147483647 && (!dataRow.singerMid || dataRow.singerMid === state.id)) result[key] = count;
+      }
       return result ? finish(result, state) : failure('NOT_FOUND');
     }
     if (state.stage === 'album.tracks' || state.stage === 'artist.tracks') {
-      if (!Array.isArray(data.songList)) return failure('INVALID_RESPONSE');
+      const returnedMid = state.stage === 'album.tracks' ? data.albumMid : data.singerMid;
+      if (returnedMid != null && returnedMid !== state.id || !Array.isArray(data.songList)) return failure('INVALID_RESPONSE');
       return paged(data.songList.map(function (entry) { return track(entry.songInfo, context); }).filter(Boolean), state, data.totalNum, undefined, data.songList.length);
     }
     if (state.stage === 'artist.albums') {
-      if (!Array.isArray(data.albumList)) return failure('INVALID_RESPONSE');
+      if (data.singerMid != null && data.singerMid !== state.id || !Array.isArray(data.albumList)) return failure('INVALID_RESPONSE');
       return paged(data.albumList.map(album).filter(Boolean), state, data.total, undefined, data.albumList.length);
     }
     if (state.stage === 'account' || state.stage === 'liked-profile') {
@@ -997,36 +1761,38 @@ import { sha1 } from '@noble/hashes/legacy.js';
         membership.request.errorResponse = true;
         return membership;
       }
-      if (!Array.isArray(data.mymusic)) return failure('INVALID_RESPONSE');
-      const favorite = data.mymusic.find(function (value) { return value && Number(value.type) === 1; });
-      const favoriteId = positiveId(favorite && favorite.id);
-      if (!favoriteId) return failure('INVALID_RESPONSE');
-      if (state.metadataOnly) {
-        return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
-          disstid: Number(favoriteId), userinfo: 1, tag: 1, orderlist: 1, song_begin: 0, song_num: 1, onlysonglist: 0, enc_host_uin: '', ctx: 1
-        }, Object.assign(state, { stage: 'liked-metadata', playlistId: favoriteId, creatorName: text(data.creator.nick), favoriteTitle: text(favorite.title) }), context, false);
-      }
-      return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(favoriteId), song_begin: state.offset, song_num: state.limit, ctx: 1 }, Object.assign(state, { stage: 'liked-tracks' }), context, false);
+      const favorite = profileFavorite(data);
+      if (!favorite) return failure('INVALID_RESPONSE');
+      const metadata = state.metadataOnly;
+      return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+        disstid: Number(favorite.id), userinfo: 1, tag: 1, orderlist: 1, onlysonglist: 0, enc_host_uin: '', ctx: 1,
+        song_begin: metadata ? 0 : state.offset, song_num: metadata ? (state.metadataLimit ? snapshotPageSize : 1) : state.limit
+      }, Object.assign(state, { stage: metadata ? 'liked-metadata' : 'liked-tracks', playlistId: favorite.id,
+        owner, creatorName: text(data.creator.nick), favoriteTitle: favorite.title, favoriteArtwork: favorite.artworkUrl }), context, false);
     }
-    if (state.stage === 'liked-metadata') {
+    if (state.stage === 'liked-metadata' || state.stage === 'liked-tracks') {
       if (Number(data.code)) return failure('UNAVAILABLE');
-      const info = object(data.dirinfo) ? data.dirinfo : null;
-      const result = info ? playlist(Object.assign({}, info, {
+      const info = data.dirinfo;
+      if (!object(info) || positiveId(info.id) !== state.playlistId ||
+          info.dirid != null && statusCode(info.dirid) !== 201 || !ownerFieldsMatch(info, state.owner)) return failure('INVALID_RESPONSE');
+      if (state.stage === 'liked-tracks') {
+        if (!Array.isArray(data.songlist)) return failure('INVALID_RESPONSE');
+        const items = data.songlist.map(value => track(value, context)).filter(Boolean).map(value => item('track', value));
+        return paged(items, state, data.total_song_num, undefined, data.songlist.length);
+      }
+      const result = playlist(Object.assign({}, info, {
         title: text(info.title).trim() || text(info.dissname).trim() || text(info.diss_name).trim() ||
           text(info.dirName).trim() || text(info.name).trim() || state.favoriteTitle.trim(),
-      })) : null;
+      }));
       if (!result || result.playlistId !== state.playlistId) return failure('INVALID_RESPONSE');
+      if (!result.artworkUrl) result.artworkUrl = state.favoriteArtwork;
       if (!result.creatorName && state.creatorName) result.creatorName = state.creatorName;
       if (result.trackCount === undefined) {
         const total = statusCode(data.total_song_num);
         if (total !== null && total >= 0) result.trackCount = total;
       }
+      if (!Number(data.hasmore)) attachSnapshot(result, data.songlist, statusCode(data.total_song_num), state.metadataLimit, context);
       return finish(result, state);
-    }
-    if (state.stage === 'liked-tracks') {
-      if (Number(data.code)) return failure('UNAVAILABLE');
-      if (!Array.isArray(data.songlist)) return failure('INVALID_RESPONSE');
-      return paged(data.songlist.map(function (value) { return track(value, context); }).filter(Boolean).map(function (value) { return item('track', value); }), state, data.total_song_num, undefined, data.songlist.length);
     }
     if (state.stage === 'library.createdPlaylists') {
       if (!ownerListMatches(data, state.owner)) return failure('UNSUPPORTED');
@@ -1102,12 +1868,49 @@ import { sha1 } from '@noble/hashes/legacy.js';
       }
       const params = state.params; const op = state.mutation;
       const next = { guid: state.guid, sessionTag: state.sessionTag, owner: state.owner, dirId: proof.dirId, playlistId: state.playlistId, params: params, mutation: op };
+      if (op === 'playlist.reorderTracks') {
+        const pages = {};
+        for (let offset = 0; offset < params.trackIds.length; offset += 100) {
+          pages['order' + offset] = moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+            disstid: Number(state.playlistId), dirid: 0, song_begin: offset, song_num: Math.min(100, params.trackIds.length - offset),
+            tag: 1, orderlist: 1
+          });
+        }
+        return batch(pages, Object.assign(next, { stage: 'order-membership' }), context, false);
+      }
       if (op === 'playlist.delete') return request('mutation', 'music.musicasset.PlaylistBaseWrite', 'DelPlaylist', { dirId: proof.dirId },
         Object.assign(next, { stage: 'mutation', allowEmpty: true, mutationSchema: 'zero-result' }), context, false);
       if (op === 'playlist.update') return playlistRequest({ playlistId: state.playlistId, limit: 1 }, 'owned-update-detail', context, next);
       const nodes = {};
       params.trackIds.forEach(function (id, index) { nodes['song' + index] = moduleCall('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_mid: id }); });
       return batch(nodes, Object.assign(next, { stage: 'playlist-song-details', trackIds: params.trackIds }), context, false);
+    }
+    if (state.stage === 'order-membership') {
+      const ids = state.params.trackIds, members = new Map();
+      for (let offset = 0; offset < ids.length; offset += 100) {
+        const page = node(data, 'order' + offset, context);
+        if (page.error) return page;
+        const info = page.dirinfo;
+        if (statusCode(page.code) !== 0 || String(info?.id) !== state.playlistId || Number(info.dirid) !== state.dirId ||
+            !ownerFieldsMatch(info, state.owner) || Number(page.total_song_num) !== ids.length ||
+            !Array.isArray(page.songlist) || page.songlist.length !== Math.min(100, ids.length - offset)) return failure('UNAVAILABLE');
+        for (const song of page.songlist) {
+          if (!mid(song?.mid) || !positiveId(song.id) || !Number.isInteger(song.type) || members.has(song.mid)) return failure('INVALID_RESPONSE');
+          const type = song.type;
+          members.set(song.mid, { songId: Number(song.id), songType: type === 0 || type === 1 ? 0 : [5, 111, 112, 113].includes(type) ? type : 1 });
+        }
+      }
+      const pairs = [];
+      for (const id of ids) {
+        if (!members.has(id)) return failure('UNAVAILABLE');
+        pairs.push(members.get(id));
+        members.delete(id);
+      }
+      return request('mutation', 'music.musicasset.PlaylistDetailWrite', 'SeqSonglist',
+        { dirId: state.dirId, tid: Number(state.playlistId), v_songPair: pairs }, { stage: 'order-ack', sessionTag: state.sessionTag }, context, false);
+    }
+    if (state.stage === 'order-ack') {
+      return statusCode(data.retCode) === 0 ? { result: true } : failure('UNAVAILABLE');
     }
     if (state.stage === 'owned-update-detail') {
       const info = data.dirinfo;

@@ -7,6 +7,8 @@ import { randomBytes, createDecipheriv, createHash } from 'node:crypto';
 import { PUBLIC_AG1 } from './src/protocol-constants.js';
 import { signBody, encryptBody, decodeHostResponse, encodeRequest, utf8Bytes, utf8Text, base64, unbase64 } from './src/transport.js';
 import { encodeAndroidRequest } from './src/android-transport.js';
+import { rankModule, rankTrackRows } from './src/rank.js';
+import { listeningReportPlan, listeningReport, artistProfile } from './src/catalog-features.js';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(root, 'index.js'), 'utf8');
@@ -61,7 +63,7 @@ function create(config = {}, playback = null, apiVersion = 1, respond = null, in
       for (let hop = 0; result && result.request; hop++) {
         assert.ok(hop < 4);
         requests.push(result.request);
-        assert.ok(/^https:\/\/(?:u|c)\.y\.qq\.com\//.test(result.request.url));
+        assert.ok(/^https:\/\/(?:u|c|stat6)\.y\.qq\.com\//.test(result.request.url));
         const stage = result.state.stage;
         const fixture = respond ? respond(result.request, result.state) : stage === 'search' ? fixtures.search : stage === 'lyrics' ? fixtures.lyrics : stage === 'playback' ? playback : fixtures.detail;
         assert.ok(fixture, `Unexpected stage: ${stage}`);
@@ -160,9 +162,16 @@ assert.deepEqual(anonymous.call('playback.qualities', { trackId }), { error: 'AU
 const missingHires = playback({});
 assert.deepEqual(missingHires.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'UNAVAILABLE' });
 assert.equal(missingHires.requests.length, 1);
-const unsupportedQuality = playback({});
-assert.deepEqual(unsupportedQuality.call('playback.resolve', { trackId, quality: 'dolby' }), { error: 'UNAVAILABLE' });
-assert.equal(unsupportedQuality.requests.length, 0);
+const missingDolby = playback({});
+assert.deepEqual(missingDolby.call('playback.resolve', { trackId, quality: 'dolby' }), { error: 'UNAVAILABLE' });
+assert.equal(missingDolby.requests.length, 1);
+const immersiveDetail = structuredClone(qualityDetail);
+Object.assign(immersiveDetail.detail.data.track_info.file, { size_new: [150000000], size_dolby: 88000000 });
+for (const [quality, filename, size] of [['jymaster', 'AI00' + mediaMid + '.flac', 150000000], ['dolby', 'D004' + mediaMid + '.mp4', 88000000]]) {
+  const selected = playback({ midurlinfo: [{ songmid: trackId, filename, purl: filename }] }, session, immersiveDetail);
+  assert.ok(selected.call('playback.qualities', { trackId }).includes(quality));
+  assert.equal(selected.call('playback.resolve', { trackId, quality }).contentLength, size);
+}
 const lower = playback({ midurlinfo: [{ songmid: trackId, filename: file, purl: file }] }, session, qualityDetail);
 assert.deepEqual(lower.call('playback.resolve', { trackId, quality: 'hires' }), { error: 'UNAVAILABLE' });
 const hiresFile = `RS01${mediaMid}.flac`;
@@ -355,9 +364,266 @@ for (const type of ['artist', 'album', 'playlist']) {
 const home = catalog.call('feed.home', { offset: 0, limit: 3 });
 assert.deepEqual(home.sections.map(section => section.id), ['recommend', 'songs', 'albums']);
 assert.ok(home.sections.every(section => section.items.length > 0));
+const dailyCard = { id: '55555', type: 500, jumptype: 10014, title: '每日30首', miscellany: { dirid: '202' } };
+const tasteCard = { id: '77777', type: 500, jumptype: 10014, title: 'Taste mix' };
+const shelfWith = (...cards) => ({ code: 0, data: { v_shelf: [{ v_niche: [{ v_card: cards }] }] } });
+const shelf = shelfWith({ ...dailyCard, id: '0' }, dailyCard, { ...tasteCard, jumptype: 3003 }, tasteCard, tasteCard);
+const radioSongs = publicFixtures.playlist.playlist.data.songlist;
+const stationWith = (...tracks) => ({ code: 0, data: { id: 99, tracks } });
+const radio = stationWith(radioSongs[0], {}, radioSongs[0], ...radioSongs.slice(1));
+const dailySongsInput = { feature: 'discovery', action: 'dailySongs' };
+const radioInput = { feature: 'discovery', action: 'personalRadio', parameters: { mode: 'default' } };
+const publicHomeFeed = { code: 0, recommend: publicFixtures.feed.recommend, songs: publicFixtures.feed.songs, albums: publicFixtures.feed.albums };
+const recentSong = { code: 0, data: { code: 0, data: { songList: [{ track: radioSongs[1] }] } } };
+const personalFeed = { ...publicHomeFeed, shelf, radio, recent: recentSong };
+const homeSource = create(session, null, 2, () => personalFeed);
+const homeSections = homeSource.call('feed.home', { limit: 3 }).sections;
+const homeRequest = requestPayload(homeSource.requests[0]);
+assert.equal(homeRequest.comm.uin, '123456');
+assert.equal(homeRequest.comm.authst, 'fixture@key');
+assert.equal(homeRequest.shelf.method, 'get_recommend_feed');
+assert.deepEqual(homeRequest.radio.param, { id: 99, num: 10 });
+assert.equal(homeRequest.recent.param.requestCnt, 1);
+assert.equal(homeSource.requests[0].errorResponse, true);
+assert.deepEqual(homeSections.map(s => s.id), ['personal', 'guess', 'taste-playlists', 'songs', 'albums']);
+assert.deepEqual(homeSections[0].cards.map(c => c.target), [{ kind: 'route', route: 'everyday', parameters: {} }, { kind: 'radio' },
+  { kind: 'route', route: 'history', parameters: {} }, { kind: 'radio', similar: true, seedIds: [radioSongs[1].mid] }]);
+assert.equal(homeSections[0].cards[2].artworkUrl, homeSections[1].items[1].track.artworkUrl);
+const deniedHistory = create(session, null, 2, () => ({
+  ...personalFeed, recent: { code: 0, data: { ...recentSong.data, code: 1000 } }
+}));
+assert.deepEqual(deniedHistory.call('feed.home', {}).sections[0].cards.map(card => card.id), ['daily', 'radio']);
+assert.deepEqual(homeSections[1].items.map(item => item.track.trackId), radioSongs.map(s => s.mid));
+assert.deepEqual(homeSections[2].items.map(item => item.playlist.playlistId), [tasteCard.id]);
+const privateOnly = create(session, null, 2, () => ({ code: 0, radio, recommend: { code: 500 } }));
+assert.deepEqual(privateOnly.call('feed.home', {}).sections.map(s => s.id), ['personal', 'guess']);
+const missingRecommendations = create(session, null, 2, () => ({
+  ...publicHomeFeed, shelf: shelfWith({ ...dailyCard, id: '0' }, tasteCard), radio: { code: 104009 },
+}));
+assert.deepEqual(missingRecommendations.call('feed.home', {}).sections.map(s => s.id), home.sections.map(s => s.id));
+for (const failedBatch of [{ code: 500 }, { code: 0, shelf: { code: 1000 }, radio: { code: 1000 }, recommend: { code: 500 } }]) {
+  const recoveredHome = create(session, null, 2, (request, state) => requestPayload(request).shelf ? failedBatch : publicResponse(request, state));
+  assert.deepEqual(recoveredHome.call('feed.home', {}).sections.map(s => s.id), home.sections.map(s => s.id));
+  assert.equal(recoveredHome.requests.length, 2);
+}
+homeSource.call('feed.home', { offset: 3 });
+assert.equal(requestPayload(homeSource.requests[1]).radio, undefined);
+
+const releaseCard = { type: 500, subtype: 511, jumptype: 10014, id: '466664', title: '', miscellany: { dirid: '0' } };
+const weekCard = { type: 800, subtype: 810, jumptype: 10042, id: '0', title: '一周听歌排行' };
+const monthCard = { ...weekCard, subtype: 811, title: '12月听歌排行' };
+const exclusiveShelf = shelfWith(dailyCard, releaseCard, weekCard, monthCard, monthCard,
+  { ...releaseCard, id: '0' }, { ...weekCard, subtype: 0 }, { ...monthCard, title: '11月听歌排行' });
+const homeRank = { code: 0, data: { rank: radioSongs.map((track, i) => ({ track, listenCnt: 5 - i })) } };
+const january = Date.UTC(2026, 11, 31, 18);
+const exclusive = create(session, null, 2, (request, state) => {
+  if (state.stage === 'feed') {
+    assert.equal(requestPayload(request).monthRank.param.date, '202612');
+    return { ...personalFeed, shelf: exclusiveShelf, ts: january, weekRank: homeRank, monthRank: homeRank };
+  }
+  const query = requestPayload(request).personal;
+  if (query.method === 'CgiGetDiss') {
+    assert.equal(query.param.disstid, Number(releaseCard.id));
+    return { code: 0, personal: { code: 0, data: { dirinfo: { id: releaseCard.id, dirid: 203, title: '的新发风向' },
+      total_song_num: radioSongs.length, songlist: radioSongs.slice(query.param.song_begin, query.param.song_begin + query.param.song_num) } } };
+  }
+  assert.equal(query.method, 'GetRank');
+  if (query.param.type === 3) assert.equal(query.param.date, '202612');
+  else { assert.equal(query.param.type, 2); assert.ok(!Object.hasOwn(query.param, 'date')); }
+  return { code: 0, personal: homeRank };
+});
+exclusive.advanceClock(january - Date.now());
+const mixes = exclusive.call('feed.home', {}).sections[0].cards.filter(c => ['releases', 'week', 'month'].includes(c.id));
+assert.deepEqual(mixes.map(c => c.title), ['新发风向', '一周听歌排行', '12月听歌排行']);
+const emptyRanking = create(session, null, 2, () => ({ ...personalFeed, shelf: exclusiveShelf, ts: january,
+  weekRank: { code: 0, data: { rank: [] } }, monthRank: { code: 1000 } }));
+const noRankCards = emptyRanking.call('feed.home', {}).sections[0].cards;
+assert.ok(noRankCards.some(c => c.id === 'releases'));
+assert.ok(!noRankCards.some(c => c.id === 'week' || c.id === 'month'));
+for (const card of mixes) {
+  const playlistId = card.target.contentRef.contentId;
+  assert.equal(card.target.kind, 'content');
+  assert.equal(card.target.contentRef.type, 'playlist');
+  const info = exclusive.call('playlist.get', { playlistId });
+  assert.equal(info.playlistId, playlistId);
+  assert.equal(info.title, card.title);
+  assert.equal(info.trackCount, 3);
+  assert.ok(!info.editableActions);
+  const first = exclusive.call('playlist.tracks', { playlistId, limit: 2 });
+  assert.deepEqual(first.items.map(t => t.trackId), radioSongs.slice(0, 2).map(t => t.mid));
+  assert.equal(first.nextCursor, '2');
+  const last = exclusive.call('playlist.tracks', { playlistId, limit: 2, cursor: first.nextCursor });
+  assert.deepEqual(last.items.map(t => t.trackId), [radioSongs[2].mid]);
+  assert.equal(last.hasMore, false);
+  const switched = create({ cookie: 'uin=o654321; qqmusic_key=other-key' }, null, 2);
+  assert.deepEqual(switched.call('playlist.get', { playlistId }), { error: 'NOT_FOUND' });
+  assert.equal(switched.requests.length, 0);
+}
+const rankId = mixes.find(c => c.id === 'month').target.contentRef.contentId;
+const noPlays = create(session, null, 2, () => ({ code: 0, personal: { code: 0, data: { rank: null } } }));
+assert.equal(noPlays.call('playlist.get', { playlistId: rankId }).trackCount, 0);
+assert.deepEqual(noPlays.call('playlist.tracks', { playlistId: rankId }), { items: [], hasMore: false });
+const wrongDirectory = create(session, null, 2, () => ({ code: 0, personal: { code: 0,
+  data: { dirinfo: { id: releaseCard.id, dirid: 201 }, songlist: radioSongs } } }));
+assert.deepEqual(wrongDirectory.call('playlist.get', { playlistId: mixes[0].target.contentRef.contentId }), { error: 'NOT_FOUND' });
+
+const thirtySongs = Array.from({ length: 31 }, (_, i) => ({ ...radioSongs[0], mid: 'daily' + i }));
+const dailySource = create(session, null, 2, (request, state) => {
+  if (state.stage === 'daily-shelf') return { code: 0, shelf };
+  assert.deepEqual(requestPayload(request).daily, { module: 'music.srfDissInfo.DissInfo', method: 'CgiGetDiss',
+    param: { disstid: Number(dailyCard.id), dirid: 0, song_begin: 0, song_num: 30, tag: 1 } });
+  return { code: 0, daily: { code: 0, data: { dirinfo: { id: dailyCard.id }, songlist: [{}, thirtySongs[0], ...thirtySongs] } } };
+});
+assert.deepEqual(dailySource.call('feature.invoke', dailySongsInput).tracks.map(t => t.trackId), thirtySongs.slice(0, 30).map(s => s.mid));
+assert.deepEqual(dailySource.storageSnapshot(), {});
+const placeholderDaily = create(session, null, 2, () => ({ code: 0, shelf: shelfWith({ ...dailyCard, id: '0' },
+  { ...tasteCard, title: '每日30首收藏集' }) }));
+assert.deepEqual(placeholderDaily.call('feature.invoke', dailySongsInput), { error: 'UNAVAILABLE' });
+assert.equal(placeholderDaily.requests.length, 1);
+const mismatchedDaily = create(session, null, 2, (_request, state) => state.stage === 'daily-shelf' ? { code: 0, shelf }
+  : { code: 0, daily: { code: 0, data: { dirinfo: { id: tasteCard.id }, songlist: thirtySongs } } });
+assert.deepEqual(mismatchedDaily.call('feature.invoke', dailySongsInput), { error: 'INVALID_RESPONSE' });
+for (const action of [dailySongsInput, radioInput]) {
+  assert.deepEqual(catalog.call('feature.invoke', action), { error: 'AUTH_REQUIRED' });
+  assert.deepEqual(create(session, null, 2, () => ({ code: 104009 })).call('feature.invoke', action), { error: 'AUTH_EXPIRED' });
+}
+const switchingAccount = { ...session };
+const staleDaily = create(switchingAccount, null, 2, () => {
+  switchingAccount.cookie = 'uin=o654321; qqmusic_key=other-key';
+  return { code: 0, shelf };
+});
+assert.deepEqual(staleDaily.call('feature.invoke', dailySongsInput), { error: 'AUTH_EXPIRED' });
+assert.equal(staleDaily.requests.length, 1);
+const nextRadioInput = { ...radioInput, parameters: { mode: 'default', recentTrackIds: JSON.stringify([radioSongs[0].mid]) } };
+const radioSource = create({}, null, 2, (request, state) => {
+  const { comm } = requestPayload(request);
+  assert.equal(comm.uin, nativePlaybackSession.musicId);
+  assert.equal(comm.authst, nativePlaybackSession.musicKey);
+  assert.equal(comm.tmeLoginType, nativePlaybackSession.loginType);
+  return { code: 0, radio: state.retry || !state.recent.length ? radio : stationWith(radioSongs[0]) };
+}, nativePlaybackStorage);
+assert.deepEqual(radioSource.call('feature.invoke', radioInput).tracks.map(t => t.trackId), radioSongs.map(s => s.mid));
+assert.deepEqual(radioSource.call('feature.invoke', nextRadioInput).tracks.map(t => t.trackId), radioSongs.slice(1).map(s => s.mid));
+assert.equal(radioSource.requests.length, 3);
+const exhaustedRadio = create(session, null, 2, () => ({ code: 0, radio: stationWith(radioSongs[0]) }));
+assert.deepEqual(exhaustedRadio.call('feature.invoke', nextRadioInput), { error: 'UNAVAILABLE' });
+assert.equal(exhaustedRadio.requests.length, 2);
+// Source discovery, recording metadata and QQ listening reports.
+{
+  const rows = [radioSongs[0], radioSongs[1]];
+  const ok = data => ({ code: 0, data });
+  const invoke = (source, feature, action, parameters = {}) => source.call('feature.invoke', { feature, action, parameters });
+  const categories = ok({ category: [{ group_id: 0, group_name: 'Style', items: [{ item_id: 3056, item_name: 'Pop' }] }] });
+  const browser = create({}, null, 2, () => ({ code: 0, categories, recommend: publicHomeFeed.recommend,
+    hot: ok({ vec_hotkey: [{ query: 'Live' }, { query: 'Live' }] }), charts: ok({ group: [{ toplist: [{ topId: 4, title: 'Hits' }] }] }) }));
+  const searchDiscovery = invoke(browser, 'discovery', 'searchDiscovery');
+  assert.ok(searchDiscovery.recommendations[0].id);
+  assert.deepEqual(searchDiscovery.hotSearches, ['Live']);
+  assert.ok(invoke(browser, 'discovery', 'searchCategories').some(c => c.id === '3056'));
+  assert.deepEqual(invoke(browser, 'discovery', 'playlistCategories').sub.map(c => c.name), ['Pop']);
+  assert.deepEqual(invoke(browser, 'discovery', 'searchHot').data.map(c => c.searchWord), ['Live']);
+  assert.equal(invoke(browser, 'discovery', 'topLists').list[0].id, 'chart:4');
+  const actual = fixtures.detail.detail.data.track_info;
+  const wiki = create({}, null, 2, (req, state) => {
+    if (state.stage === 'wiki-detail') return { code: 0, detail: ok({ track_info: actual,
+      info: { genre: { title: 'Genre', content: [{ value: 'Pop' }] } } }) };
+    assert.equal(requestPayload(req).related.param.songid, actual.id);
+    return { code: 0, labels: ok({ labels: [{ tagTxt: 'Live' }] }),
+      related: ok({ vecSong: [{ track: actual }, { track: rows[0] }] }),
+      lists: ok({ vecPlaylist: [{ tid: 7, title: 'Related', playCnt: '' }] }) };
+  });
+  const page = invoke(wiki, 'social', 'songWiki', { songId: trackId });
+  assert.equal(page.attributes[0].value, 'Pop');
+  assert.equal(page.tagGroups[0].values[0], 'Live');
+  assert.deepEqual(page.similarSongs.map(s => s.id), [rows[0].mid]);
+  assert.deepEqual(page.relatedPlaylists, [{ id: '7', title: 'Related', artworkUrl: null }]);
+  assert.deepEqual(artistProfile({ ex_info: { foreign_name: 'A' }, wiki: '<basic><item><key><![CDATA[别名]]></key><value><![CDATA[B、C]]></value></item></basic>' }, s => s || ''), { alternateNames: ['A'], aliases: ['B', 'C'] });
+  const similar = create(session, null, 2, (req, state) => {
+    const payload = requestPayload(req);
+    if (state.stage === 'similar-seeds') {
+      assert.deepEqual(payload.seedInfo.param.mids, [trackId]);
+      return { code: 0, seedInfo: ok({ tracks: [actual] }) };
+    }
+    assert.deepEqual(payload.radar.param.EntranceSongs, [actual.id]);
+    return { code: 0, radar: ok({ BaseSongIds: [actual.id], VecSongs: [actual, ...rows, ...rows].map(Track => ({ Track })) }) };
+  });
+  assert.deepEqual(invoke(similar, 'discovery', 'personalRadio', { similar: true, seedTrackIds: JSON.stringify([trackId]),
+    recentTrackIds: JSON.stringify([rows[1].mid]) }).tracks.map(s => s.trackId), [rows[0].mid]);
+
+  const ranks = create(session, null, 2, (req, state) => {
+    if (state.stage === 'rank-owner') return { code: 0, data: { creator: { encrypt_uin: 'private-owner', uin: '123456' } } };
+    assert.equal(requestPayload(req).rank.param.type, 3);
+    return { code: 0, rank: ok({ rank: [{ track: rows[0], listenCnt: 7 }] }) };
+  });
+  assert.deepEqual(invoke(ranks, 'stats', 'userPlayRecordPeriods'), ['week', 'month']);
+  assert.equal(invoke(ranks, 'stats', 'userPlayRecords', { userId: 'enc:private-owner', period: 'month' })[0].playCount, 7);
+  assert.equal(invoke(ranks, 'stats', 'userPlayRecords', { userId: 'enc:someone-else', period: 'week' }).error, 'PERMISSION_DENIED');
+  assert.equal(invoke(ranks, 'stats', 'userPlayRecords', { userId: 'enc:private-owner', allTime: true }).error, 'UNSUPPORTED');
+  for (const [period, availableDates] of [['week', ['20261130', '20261123', '20261116', '20261109']],
+    ['month', ['202612', '202611', '202610', '202609', '202608', '202607']]]) {
+    const history = create(session, null, 2, (req, state) => {
+      if (state.stage === 'rank-owner') return { code: 0, data: { creator: { encrypt_uin: 'private-owner', uin: '123456' } } };
+      const { rank, dates } = requestPayload(req);
+      assert.equal(dates.method, 'GetBar');
+      assert.equal(rank.method, 'GetRank');
+      assert.equal(dates.param.type, period === 'week' ? 2 : 3);
+      assert.equal(dates.param.type, rank.param.type);
+      const rowsForPeriod = rank.param.date === availableDates[1] ? [{ track: rows[0], listenCnt: 7 }] : null;
+      return { code: 0, rank: ok({ rank: rowsForPeriod }), dates: ok({ availableDates: [...availableDates].reverse() }) };
+    });
+    const query = { period, userId: 'enc:private-owner' };
+    const load = date => invoke(history, 'stats', 'userPlayRecordPage', { ...query, date });
+    assert.deepEqual(load(), { date: availableDates[0], availableDates, records: [] });
+    const previous = load(availableDates[1]);
+    assert.equal(previous.date, availableDates[1]);
+    assert.equal(previous.records[0].playCount, 7);
+    assert.deepEqual(previous.availableDates, availableDates);
+    assert.equal(load(period === 'week' ? '20260601' : '202606').error, 'UNAVAILABLE');
+    assert.equal(load(period === 'week' ? '20261124' : '202613').error, 'INVALID_RESPONSE');
+    assert.equal(invoke(history, 'stats', 'userPlayRecordPage', { ...query, userId: 'enc:someone-else' }).error, 'PERMISSION_DENIED');
+  }
+  const badRanks = (rank, dates) => create(session, null, 2, (_, state) => state.stage === 'rank-owner'
+    ? { code: 0, data: { creator: { encrypt_uin: 'private-owner' } } } : { code: 0, rank: ok({ rank }), dates });
+  for (const [rank, dates, error] of [
+    [[{ track: {}, listenCnt: 1 }], ok({ availableDates: ['202612'] }), 'INVALID_RESPONSE'],
+    [null, ok({ availableDates: ['202613'] }), 'INVALID_RESPONSE'],
+    [null, { code: 1000 }, 'AUTH_EXPIRED'],
+  ]) assert.equal(invoke(badRanks(rank, dates), 'stats', 'userPlayRecordPage', { userId: 'enc:private-owner', period: 'month' }).error, error);
+  const now = Date.parse('2026-12-03T04:00:00Z');
+  const plan = listeningReportPlan({ period: 'Week', endTimeMs: Date.parse('2026-11-27T12:00:00Z') }, now);
+  assert.equal(plan.modules.week20261123.method, 'GetBar');
+  // The weekly chart indexes Sunday as zero; 285 seconds is the average, not the week total.
+  const days = ['23', '24', '25', '26', '27', '28', '29'];
+  const report = { availableDates: ['20261123'], listenTime: { listenTimeSec: 285 },
+    bar: { optionResults: Object.fromEntries(days.map(v => ['202611' + v, v === '27' ? [{ id: 1, value: 1996 }] : null])) },
+    week: { chart: { chartInfo: Array.from({ length: 7 }, (_, index) => ({ value: index === 5 ? 1996 : 0 })) } } };
+  const week = listeningReport(plan.state, () => report).result;
+  assert.equal(week.totalMinutes, 33);
+  assert.equal(week.listenedDays, 1);
+  assert.deepEqual(week.bins.filter(b => b.durationMinutes), [{ period: '2026-11-27', durationMinutes: 33 }]);
+  assert.equal(listeningReport(plan.state, () => ({ ...report, availableDates: [] })).error, 'UNAVAILABLE');
+  assert.equal(listeningReport(plan.state, () => ({ ...report, week: {} })).error, 'INVALID_RESPONSE');
+  const oldMonth = listeningReportPlan({ period: 'Month', endTimeMs: Date.parse('2026-11-30T12:00:00Z') }, now);
+  const emptyReport = listeningReport(oldMonth.state, key => {
+    const date = oldMonth.modules[key].param.date;
+    return { availableDates: [date], listenTime: { listenTimeSec: 0 }, bar: { optionResults: {} }, optionResults: [] };
+  }).result;
+  assert.equal(emptyReport.partialPeriod, true);
+  assert.equal(emptyReport.hasPreviousPeriod, false);
+  assert.equal(emptyReport.bins[0].period, '2026-11-04');
+  assert.equal(emptyReport.bins.at(-1).period, '2026-11-30');
+  assert.equal(listeningReportPlan({ period: 'Month', endTimeMs: Date.parse('2026-06-30T04:00:00Z') }, now).error, 'UNAVAILABLE');
+  const loggedInStats = create(session, null, 2, () => ({ code: 0, week20261123: ok(report) }));
+  loggedInStats.advanceClock(now - Date.now());
+  assert.deepEqual(invoke(loggedInStats, 'stats', 'listeningStatsReport', { period: 'Week', endTimeMs: Date.parse('2026-11-27T12:00:00Z') }), week);
+  assert.equal(loggedInStats.requests.length, 1);
+  assert.equal(invoke(catalog, 'stats', 'listeningStatsReport', { period: 'Week' }).error, 'AUTH_REQUIRED');
+}
+
 const recommended = home.sections[0].items[0].playlist;
 assert.equal(recommended.playlistId, '8044204090');
 assert.equal(catalog.call('playlist.get', { playlistId: recommended.playlistId }).title, recommended.title);
+assert.equal(catalog.call('playlist.get', { playlistId: recommended.playlistId }).supportsComments, true);
 assert.equal(recommended.playCount, undefined);
 for (const field of ['access_num', 'listennum', 'listen_num']) {
   for (const count of [0, 4500000000, '4500000000']) {
@@ -417,11 +683,28 @@ assert.deepEqual([firstNewAlbums, lastNewAlbums].flatMap(page => page.sections[0
 const chart = catalog.call('feed.discover', { categoryId: 'charts', offset: 0, limit: 3 }).sections[0].items[0].playlist;
 assert.equal(chart.playlistId, 'chart:62');
 assert.equal(catalog.call('playlist.get', { playlistId: chart.playlistId }).playlistId, chart.playlistId);
+assert.equal(catalog.call('playlist.get', { playlistId: chart.playlistId }).supportsComments, undefined);
 assert.equal(catalog.call('playlist.tracks', { playlistId: chart.playlistId, offset: 0, limit: 3 }).items.length, 3);
 const album = home.sections.find(section => section.id === 'albums').items[0].album;
 assert.equal(catalog.call('album.get', { albumId: album.albumId }).albumId, album.albumId);
+assert.equal(catalog.call('album.get', { albumId: album.albumId }).supportsComments, true);
 assert.equal(catalog.call('album.tracks', { albumId: album.albumId, offset: 0, limit: 3 }).items.length, 2);
 const albumId = publicFixtures.album.album.data.basicInfo.albumMid;
+// Older responses may omit the parent ID. An explicit ID must identify the requested catalog.
+for (const [operation, params, capture, key, field, container] of [
+  ['playlist.tracks', { playlistId: '42' }, 'playlist', 'playlist', 'id', 'dirinfo'],
+  ['playlist.tracks', { playlistId: 'chart:42' }, 'chart', 'chart', 'topId', 'data'],
+  ['album.tracks', { albumId: 'OtherAlbum' }, 'album-tracks', 'albumTracks', 'albumMid'],
+  ['artist.tracks', { artistId: 'OtherArtist' }, 'artist-tracks', 'artistTracks', 'singerMid'],
+  ['artist.albums', { artistId: 'OtherArtist' }, 'artist-albums', 'artistAlbums', 'singerMid'],
+]) {
+  const response = structuredClone(publicFixtures[capture]);
+  const scoped = create({}, null, 2, () => response);
+  assert.equal(scoped.call(operation, params).error, 'INVALID_RESPONSE');
+  const row = response[key].data;
+  delete (container ? row[container] : row)[field];
+  assert.ok(scoped.call(operation, params).items.length > 0);
+}
 const fullAlbumSongs = Array.from({ length: 45 }, (_, index) => ({ songInfo: {
   ...publicFixtures['album-tracks'].albumTracks.data.songList[0].songInfo,
   mid: 'AlbumTrack' + index, title: 'Album recording ' + index,
@@ -444,6 +727,44 @@ const fullAlbum = create({}, null, 2, (request, state) => {
 });
 assert.equal(fullAlbum.call('album.get', { albumId }).trackCount, 45);
 assert.equal(fullAlbum.requests.length, 2, 'Only missing album totals need one small count request');
+// Publish the index only when this first page covers the entire collection. Repeated positions are significant.
+{
+  const raw = publicFixtures.playlist.playlist.data;
+  const rows = [raw.songlist[0], raw.songlist[0], raw.songlist[1]];
+  const ordered = rows.map(s => s.mid);
+  const playlistId = String(raw.dirinfo.id);
+  const playlistData = { dirinfo: { ...raw.dirinfo, songnum: 3 }, songlist: rows, total_song_num: 3 };
+  const play = payload => create({}, null, 2, () => ({ code: 0, playlist: { code: 0, data: payload } }));
+  const small = play(playlistData);
+  const index = small.call('playlist.get', { playlistId, metadataLimit: 1 });
+  assert.deepEqual(index.trackIds, ordered);
+  assert.deepEqual(index.tracks.map(t => t.trackId), ordered.slice(0, 1));
+  assert.equal(requestPayload(small.requests[0]).playlist.param.song_num, 30);
+  assert.equal(small.call('playlist.get', { playlistId, includeTracks: false, metadataLimit: 30 }).trackIds, undefined);
+  assert.equal(requestPayload(small.requests[1]).playlist.param.song_num, 1);
+  for (const partial of [{ ...playlistData, total_song_num: 4 }, { ...playlistData, hasmore: 1 },
+    { ...playlistData, dirinfo: { ...playlistData.dirinfo, songnum: 4 } }, { ...playlistData, songlist: [rows[0], {}, rows[1]] }]) {
+    assert.equal(play(partial).call('playlist.get', { playlistId, includeTracks: true }).trackIds, undefined);
+  }
+  const albumData = publicFixtures.album.album;
+  const albumSource = (songs, info = albumData) => create({}, null, 2, () => ({ code: 0, album: info, albumTracks: { code: 0, data: songs } }));
+  const albumSongs = { albumMid: albumId, totalNum: 3, curBegin: 0, songList: rows.map(songInfo => ({ songInfo })) };
+  const albumSourceWithRows = albumSource(albumSongs);
+  const albumIndex = albumSourceWithRows.call('album.get', { albumId, metadataLimit: 999 });
+  assert.deepEqual(albumIndex.trackIds, ordered);
+  assert.deepEqual(albumIndex.tracks.map(t => t.trackId), [...new Set(ordered)]);
+  assert.equal(albumIndex.trackCount, 3);
+  assert.equal(albumSourceWithRows.requests.length, 1);
+  assert.equal(requestPayload(albumSourceWithRows.requests[0]).albumTracks.param.num, 30);
+  for (const bad of [{ ...albumSongs, albumMid: 'Other' }, { ...albumSongs, curBegin: 1 },
+    { ...albumSongs, totalNum: 4 }, { ...albumSongs, totalNum: null }, { ...albumSongs, songList: [{}, {}, {}] }]) {
+    assert.equal(albumSource(bad).call('album.get', { albumId, includeTracks: true }).trackIds, undefined);
+  }
+  assert.deepEqual(albumSource({ albumMid: albumId, songList: [], totalNum: 0 }).call('album.get', { albumId, includeTracks: true }).trackIds, []);
+  const metadataOnly = create({}, null, 2, () => ({ code: 0, album: { code: 0, data: { ...albumData.data, totalNum: 3 } } }));
+  assert.equal(metadataOnly.call('album.get', { albumId, metadataLimit: 30, includeTracks: false }).trackIds, undefined);
+  assert.equal(requestPayload(metadataOnly.requests[0]).albumTracks, undefined);
+}
 const firstAlbumPage = fullAlbum.call('album.tracks', { albumId, offset: 0, limit: 30 });
 assert.equal(firstAlbumPage.items.length, 30);
 assert.equal(firstAlbumPage.hasMore, true);
@@ -510,7 +831,7 @@ assert.equal(category.sections[0].items[0].type, 'playlist');
 assert.ok(category.sections[0].items[0].playlist.artworkUrl.startsWith('https://p.qpic.cn/'));
 assert.ok(catalog.requests.every(request => !request.headers.Cookie));
 assert.deepEqual(create({}, null, 2).call('account.get', {}), null);
-for (const operation of manifest.capabilities.filter(operation => /^(library\.|track\.(?:like|liked)$|collection\.|playlist\.(?:create|update|delete|addTracks|removeTracks)$)/.test(operation))) {
+for (const operation of manifest.capabilities.filter(operation => /^(library\.|track\.(?:like|liked)$|collection\.|playlist\.(?:create|update|delete|addTracks|removeTracks|reorderTracks)$)/.test(operation))) {
   const denied = create({}, null, 2);
   assert.deepEqual(denied.call(operation, {}), { error: 'AUTH_REQUIRED' }, operation);
   assert.equal(denied.requests.length, 0);
@@ -545,7 +866,7 @@ function privateResponse(request, state) {
     const param = requestPayload(request).playlist.param;
     assert.equal(param.disstid, 99887766);
     assert.equal(param.song_begin, 0);
-    assert.equal(param.song_num, 1);
+    assert.equal(param.song_num, 30);
     assert.equal(param.onlysonglist, 0);
     return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo: {
       id: 99887766, dirid: 201, title: '我喜欢', owndir: 1, host_uin: '123456',
@@ -554,7 +875,8 @@ function privateResponse(request, state) {
   }
   if (state.stage === 'liked-tracks') {
     assert.equal(requestPayload(request).playlist.param.disstid, 99887766);
-    return publicFixtures.playlist;
+    return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo: { id: 99887766, dirid: 201, host_uin: 0 },
+      songlist: radioSongs, total_song_num: radioSongs.length } } };
   }
   if (state.stage === 'library.createdPlaylists' || state.stage === 'owner-list') return ownCreated;
   if (state.stage === 'library.savedPlaylists') return { code: 0, data: { totaldiss: 2, cdlist: [{ dissid: '8044204090', dissname: 'Saved one', songnum: 3 }, { dissid: '8870221359', dissname: 'Saved two', songnum: 1 }] } };
@@ -634,19 +956,39 @@ assert.deepEqual(likedMetadata, {
   trackCount: 3,
 });
 assert.equal(likedMetadata.editableActions, undefined);
+const indexedLikes = create(session, null, 2, (request, state) => {
+  const response = privateResponse(request, state);
+  if (state.stage === 'liked-metadata') response.playlist.data.songlist = [radioSongs[0], radioSongs[0], radioSongs[1]];
+  return response;
+});
+const favoriteSnapshot = indexedLikes.call('library.likedTracks', { metadataOnly: true, metadataLimit: 1, offset: 10 });
+assert.deepEqual(favoriteSnapshot.trackIds, [radioSongs[0].mid, radioSongs[0].mid, radioSongs[1].mid]);
+assert.deepEqual(favoriteSnapshot.tracks.map(t => t.trackId), [radioSongs[0].mid]);
+assert.equal(indexedLikes.requests.length, 2, 'The owner lookup and the original metadata request suffice');
+for (const metadataOnly of [false, true]) {
+  for (const dirinfo of [{ id: 123, dirid: 201 }, { id: 99887766, dirid: 9 },
+    { id: 99887766, dirid: 201, host_uin: '7654321' }, { id: 99887766, dirid: 201, encrypt_uin: 'foreign-user' }]) {
+    const mismatched = create(session, null, 2, (request, state) => {
+      if (state.stage === 'liked-profile') return profile;
+      return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo, songlist: radioSongs, total_song_num: 3 } } };
+    });
+    assert.equal(mismatched.call('library.likedTracks', { metadataOnly, offset: 0, limit: 3 }).error, 'INVALID_RESPONSE');
+  }
+}
 const mismatchedLikedMetadata = create(session, null, 2, (request, state) =>
   state.stage === 'liked-metadata' ? publicFixtures.playlist : privateResponse(request, state));
 assert.deepEqual(mismatchedLikedMetadata.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true, metadataLimit: 1 }),
   { error: 'INVALID_RESPONSE' });
 const fallbackLikedMetadata = create(session, null, 2, (request, state) => {
-  if (state.stage === 'liked-profile') return { ...profile, data: { ...profile.data, mymusic: [{ type: 1, id: '99887766', title: '我喜欢', num0: 5 }] } };
+  if (state.stage === 'liked-profile') return { ...profile, data: { ...profile.data, mymusic: [
+    { type: 1, id: '99887766', title: '我喜欢', num0: 5, picurl: '//p.qpic.cn/from-profile' }] } };
   if (state.stage === 'liked-metadata') return { code: 0, playlist: { code: 0, data: { code: 0, dirinfo: { id: 99887766, dirid: 201, title: '   ', picurl: '' }, total_song_num: 5 } } };
   return privateResponse(request, state);
 });
 assert.deepEqual(fallbackLikedMetadata.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true }), {
   playlistId: '99887766',
   title: '我喜欢',
-  artworkUrl: '',
+  artworkUrl: 'https://p.qpic.cn/from-profile',
   creatorName: 'Fixture account',
   description: '',
   trackCount: 5,
@@ -654,7 +996,7 @@ assert.deepEqual(fallbackLikedMetadata.call('library.likedTracks', { offset: 0, 
 const created = personal.call('library.createdPlaylists', { offset: 0, limit: 2 });
 assert.equal(created.items.length, 2);
 assert.equal(created.items[0].playlist.playlistId, OWN_PLAYLIST_ID);
-assert.deepEqual(created.items[0].playlist.editableActions, ['update', 'delete', 'addTracks', 'removeTracks']);
+assert.deepEqual(created.items[0].playlist.editableActions, ['update', 'delete', 'addTracks', 'removeTracks', 'reorderTracks']);
 assert.equal(created.hasMore, false);
 assert.equal(created.nextCursor, undefined);
 // Server positions include up to nine system directories, independently of visible items.
@@ -704,6 +1046,33 @@ const saved = personal.call('library.savedPlaylists', { offset: 0, limit: 2 });
 assert.ok(saved.items.every(value => !value.playlist.editableActions));
 assert.equal(personal.call('library.savedAlbums', { offset: 0, limit: 2 }).items[0].album.albumId, '000LFWfZ3G7QtG');
 assert.equal(personal.call('library.followedArtists', { offset: 0, limit: 2 }).items[0].artist.artistId, '0025NhlN2yWrP4');
+const favoriteDirectory = {
+  code: 0, dirinfo: { id: 1234567890, dirid: 201, title: '我喜欢', host_uin: '123456' },
+  songlist: [fixtures.detail.detail.data.track_info]
+};
+const followedSinger = { MID: '0025NhlN2yWrP4', Name: '周杰伦', IsFollow: true };
+function accountCardsFor(liked, follows) {
+  const client = create(session, null, 2, request => {
+    const batch = requestPayload(request);
+    assert.equal(batch.liked.param.disstid, 0);
+    assert.equal(batch.liked.param.dirid, 201);
+    assert.equal(batch.following.param.HostUin, '');
+    return { ...publicHomeFeed, liked: { code: 0, data: liked }, following: { code: 0, data: { List: follows } } };
+  });
+  const feed = client.call('feed.home', {});
+  assert.equal(client.requests.length, 1);
+  return feed.sections.find(s => s.id === 'personal')?.cards || [];
+}
+const libraryCards = accountCardsFor(favoriteDirectory, [null, followedSinger, followedSinger]);
+assert.deepEqual(libraryCards.map(c => c.target.contentRef), [
+  { type: 'playlist', contentId: '1234567890' }, { type: 'artist', contentId: followedSinger.MID }
+]);
+assert.ok(libraryCards.every(c => c.artworkUrl));
+const favoriteWithCover = { ...favoriteDirectory, dirinfo: { ...favoriteDirectory.dirinfo,
+  picurl: 'https://invalid.example/ignored', picurl2: 'https://p.qpic.cn/favorite-art' } };
+assert.equal(accountCardsFor(favoriteWithCover, [])[0].artworkUrl, 'https://p.qpic.cn/favorite-art');
+assert.deepEqual(accountCardsFor({ ...favoriteDirectory, songlist: [] }, []), []);
+assert.deepEqual(accountCardsFor({ ...favoriteDirectory, login_uin: '999' }, [{ ...followedSinger, IsFollow: false }]), []);
 assert.equal(personal.call('track.liked', { trackId }), true);
 for (const type of ['playlist', 'album', 'artist']) {
   const id = { playlist: '8044204090', album: '000LFWfZ3G7QtG', artist: '0025NhlN2yWrP4' }[type];
@@ -722,6 +1091,9 @@ last = requestPayload(personal.requests.at(-1)).mutation;
 assert.equal(last.module, 'music.musicasset.PlaylistBaseWrite');
 assert.equal(last.method, 'AddPlaylist');
 assert.equal(last.param.dirName, 'A new playlist');
+assert.equal(last.param.dirShow, 1);
+assert.equal(personal.call('playlist.create', { title: 'Private', privacy: true }).playlistId, '1122334455');
+assert.equal(requestPayload(personal.requests.at(-1)).mutation.param.dirShow, 2);
 assert.equal(personal.call('playlist.update', { playlistId: OWN_PLAYLIST_ID, title: 'New title' }), true);
 last = requestPayload(personal.requests.at(-1)).mutation;
 assert.equal(last.method, 'EditPlaylist');
@@ -741,8 +1113,76 @@ assert.equal(requestPayload(personal.requests.at(-1)).mutation.param.dirId, 7);
 const otherOwner = create(session, null, 2, () => publicFixtures.playlist);
 assert.deepEqual(otherOwner.call('playlist.delete', { playlistId: OWN_PLAYLIST_ID }), { error: 'INVALID_RESPONSE' });
 assert.equal(otherOwner.requests.length, 1);
-assert.ok(!Object.hasOwn(manifest, 'playlist.reorderTracks'));
-assert.ok(!manifest.capabilities.includes('playlist.reorderTracks'));
+assert.ok(manifest.capabilities.includes('playlist.reorderTracks'));
+
+const reorderIds = ['AnotherFixture', trackId];
+function reorderClient(membership, acknowledgement) {
+  return create(session, null, 2, (request, state) => {
+    if (state.stage === 'order-membership') {
+      const page = requestPayload(request).order0;
+      assert.equal(page.param.disstid, Number(OWN_PLAYLIST_ID));
+      assert.equal(page.param.song_num, 2);
+      return { code: 0, order0: { code: 0, data: membership } };
+    }
+    if (state.stage === 'order-ack') {
+      const write = requestPayload(request).mutation;
+      assert.equal(write.method, 'SeqSonglist');
+      assert.deepEqual(write.param, { dirId: 7, tid: Number(OWN_PLAYLIST_ID),
+        v_songPair: [{ songId: 412, songType: 0 }, { songId: 97773, songType: 0 }] });
+      return { code: 0, mutation: { code: 0, data: acknowledgement } };
+    }
+    return privateResponse(request, state);
+  });
+}
+const orderPage = { ...ownPlaylist.playlist.data, total_song_num: 2,
+  songlist: [{ id: 97773, type: 0, mid: trackId }, { id: 412, type: 1, mid: 'AnotherFixture' }] };
+const reorder = (client, ids = reorderIds) => client.call('playlist.reorderTracks', { playlistId: OWN_PLAYLIST_ID, trackIds: ids });
+assert.equal(reorder(reorderClient(orderPage, { retCode: 0 })), true);
+assert.deepEqual(reorder(reorderClient(orderPage, {})), { error: 'UNAVAILABLE' });
+for (const [page, ids] of [[{ ...orderPage, total_song_num: 3 }, reorderIds], [orderPage, [trackId, trackId]],
+  [{ ...orderPage, dirinfo: { ...orderPage.dirinfo, host_uin: '456789' } }, reorderIds]]) {
+  const client = reorderClient(page, {});
+  assert.deepEqual(reorder(client, ids), { error: 'UNAVAILABLE' });
+  assert.equal(client.requests.length, 3);
+}
+
+const canonicalTracks = create({}, null, 2, request => {
+  const { param } = requestPayload(request).tracks;
+  assert.deepEqual(param.mids, [trackId, 'Missing', 'Duplicate', trackId]);
+  return { code: 0, tracks: { code: 0, data: { tracks: [
+    { ...fixtures.detail.detail.data.track_info, mid: 'Duplicate' }, fixtures.detail.detail.data.track_info] } } };
+});
+assert.deepEqual(canonicalTracks.call('catalog.tracks', { trackIds: [trackId, 'Missing', 'Duplicate', trackId] }).map(t => t.trackId),
+  [trackId, 'Duplicate', trackId]);
+assert.equal(canonicalTracks.requests.length, 1);
+
+const directLink = (url, type, id) => {
+  const client = create();
+  assert.deepEqual(client.call('links.resolve', { url }), id ? { contentRef: { providerId: 'qqmusic', type, contentId: id } } : null);
+  assert.equal(client.requests.length, 0);
+};
+directLink('https://y.qq.com/n/ryqq/songDetail/' + trackId, 'track', trackId);
+directLink('https://i.y.qq.com/n2/m/share/details/taoge.html?id=8044204090', 'playlist', '8044204090');
+directLink('https://y.qq.com/n/ryqq/toplist/62', 'playlist', 'chart:62');
+directLink('https://y.qq.com.other.example/n/ryqq/songDetail/' + trackId);
+directLink('https://i.y.qq.com/n2/m/share/details/taoge.html?id=12&id=34');
+const linkedArtist = create({}, null, 2, request => {
+  assert.equal(requestPayload(request).detail.param.singerId, 4558);
+  return { code: 0, detail: { code: 0, data: { singerMid: '0025NhlN2yWrP4',
+    songList: [{ songInfo: { singer: [{ id: 4558, mid: '0025NhlN2yWrP4' }] } }] } } };
+});
+assert.equal(linkedArtist.call('links.resolve', { url: 'https://y.qq.com/n/ryqq/singer/4558' }).contentRef.contentId, '0025NhlN2yWrP4');
+const linkEngine = vm.createContext({});
+vm.runInContext(source, linkEngine);
+const linkContext = pluginContext(2, {}, {});
+const short = linkEngine.sourcePlugin['links.resolve']({ url: 'https://c6.y.qq.com/base/fcgi-bin/u?__=TEST' }, linkContext);
+assert.equal(short.request.includeFinalUrl, true);
+assert.equal(short.request.headers?.Cookie, undefined);
+for (const [url, id] of [['https://y.qq.com/n/ryqq/songDetail/' + trackId, trackId],
+  [short.request.url, undefined], ['https://example.org/n/ryqq/songDetail/' + trackId, undefined]]) {
+  const resolved = linkEngine.sourcePlugin.onResponse('links.resolve', { status: 200, finalUrl: url }, short.state, linkContext);
+  assert.equal(resolved.result?.contentRef?.contentId, id);
+}
 assert.equal(manifest.apiVersion, 2);
 assert.deepEqual(manifest.searchTypes, ['track', 'playlist', 'album', 'artist']);
 assert.ok(personal.requests.every(request => request.headers.Cookie === session.cookie));
@@ -833,7 +1273,7 @@ const publicMetadata = publicWithOwnFlag.call('playlist.get', { playlistId: '804
 assert.ok(!publicMetadata.editableActions);
 const provenOwn = create(session, null, 2, (request, state) => state.stage === 'playlist.get' ? ownPlaylist : privateResponse(request, state));
 assert.deepEqual(provenOwn.call('playlist.get', { playlistId: OWN_PLAYLIST_ID }).editableActions,
-  ['update', 'delete', 'addTracks', 'removeTracks']);
+  ['update', 'delete', 'addTracks', 'removeTracks', 'reorderTracks']);
 assert.equal(provenOwn.requests.length, 3);
 
 function isMutationRequest(request) {
@@ -883,7 +1323,7 @@ for (const numericUin of [undefined, 0, '0']) {
   assert.equal(privacy.call('account.get', {}).accountId, 'enc:' + OWNER_ENCRYPTED_UIN);
   assert.equal(privacy.call('library.likedTracks', { offset: 0, limit: 3 }).items[0].type, 'track');
   assert.deepEqual(privacy.call('library.createdPlaylists', { offset: 0, limit: 3 }).items[0].playlist.editableActions,
-    ['update', 'delete', 'addTracks', 'removeTracks']);
+    ['update', 'delete', 'addTracks', 'removeTracks', 'reorderTracks']);
   const before = privacy.requests.length;
   assert.equal(privacy.call('playlist.delete', { playlistId: OWN_PLAYLIST_ID }), true);
   assert.equal(privacy.requests.length - before, 3);
@@ -1106,7 +1546,7 @@ for (const flags of [{ [trackId]: 1 }, { [trackId]: 1, BatchSong2: 'unknown' }, 
   const badBatch = create(session, null, 2, () => ({ code: 0, liked: { code: 0, data: { m_fan: flags } } }));
   assert.deepEqual(badBatch.call('track.liked', { trackIds: favoriteIds }), { error: 'INVALID_RESPONSE' });
 }
-for (const options of [{ privacy: true }, { privacy: 'false' }, { type: 'VIDEO' }, { type: 'SHARED' }]) {
+for (const options of [{ privacy: 'false' }, { type: 'VIDEO' }, { type: 'SHARED' }]) {
   const unsupported = create(session, null, 2);
   assert.deepEqual(unsupported.call('playlist.create', { title: 'Fixture', ...options }), { error: 'UNSUPPORTED' });
   assert.equal(unsupported.requests.length, 0);
@@ -1154,8 +1594,8 @@ function completeApp(client, start, effect = { ok: true, result: approvedQr }) {
 const manualConfig = { ...session };
 const appLogin = create(manualConfig, null, 2, appLoginFixture);
 assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'web' });
-assert.deepEqual(loginCall(appLogin, 'webLogin'), { error: 'UNSUPPORTED' });
-assert.deepEqual(loginCall(appLogin, 'wechatWebLogin'), { error: 'UNSUPPORTED' });
+assert.equal(loginCall(appLogin, 'webLogin').hostEffect.type, 'web.auth');
+assert.equal(loginCall(appLogin, 'wechatWebLogin').hostEffect.type, 'web.auth');
 const appStart = loginCall(appLogin, 'appQrLogin', { url: 'https://untrusted.example/' });
 assert.deepEqual(appStart.hostEffect, { type: 'sdk.call', parameters: {
   name: 'qqmusic.qrLogin', arguments: { qrcodeId: qrId, imageBase64: qrPng },
@@ -1241,11 +1681,425 @@ const expiredStart = loginCall(expiredLogin, 'appQrLogin');
 expiredLogin.advanceClock(5 * 60 * 1000 + 1);
 assert.deepEqual(completeApp(expiredLogin, expiredStart), { error: 'AUTH_EXPIRED' });
 assert.deepEqual(expiredLogin.storageSnapshot(), {});
-assert.deepEqual(manifest.features.login, ['appQrLogin', 'sessionState', 'logout']);
+assert.deepEqual(manifest.features.login, ['appQrLogin', 'sessionState', 'logout', 'importCookie', 'exportSession', 'webLogin', 'wechatWebLogin']);
 assert.deepEqual(manifest.sessionKeys, ['cookie', 'manualCookieTag', 'appSession']);
 assert.deepEqual(manifest.sessionCookieNames.cookie, ['uin', 'p_uin', 'wxuin', 'wxopenid', 'qqmusic_uin', 'qqmusic_key', 'qm_keyst', 'p_skey', 'skey', 'p_lskey', 'lskey', 'login_type', 'qqmusic_guid']);
-assert.deepEqual(manifest.permissions.effects, ['sdk.call']);
+assert.deepEqual(manifest.permissions.effects, ['sdk.call', 'web.auth']);
 assert.deepEqual(manifest.permissions.nativeSdks, ['qqmusic.qrLogin']);
-assert.deepEqual(manifest.featureRoutes, ['account/login']);
+assert.ok(manifest.featureRoutes.includes('account/login'));
 assert.deepEqual(manifest.concurrentReadFeatures.login, ['sessionState']);
 console.log('QQ app authentication: bounded QR, verified identity, atomic session replacement, legacy cookies and cancellation passed offline.');
+
+const recentInput = { feature: 'stats', action: 'recentSongs', parameters: { limit: 120 } };
+const historySong = fixtures.detail.detail.data.track_info;
+const historySeconds = 1796218221;
+const historyStorage = { guid: '1234567890' };
+const recentFixture = data => ({ code: 0, recent: { code: 0, data } });
+const recentClient = create(session, null, 2, request => {
+  assert.deepEqual(requestPayload(request).recent, { module: 'music.musicasset.PlayRecentlyRead', method: 'GetPlayRecentlyInfo',
+    param: { requestCnt: 100, type: 2, updateTime: 0, lastTime: 0 } });
+  return recentFixture({ code: 0, data: { songList: [
+    { track: historySong, lastTime: historySeconds }, { track: historySong }, {},
+    { track: { ...historySong, mid: 'other', singer: [{ name: 'A' }, ...historySong.singer] }, lastTime: (historySeconds - 2) * 1000 }
+  ] } });
+});
+const recentTracks = recentClient.call('feature.invoke', recentInput);
+assert.equal(recentTracks.length, 2);
+assert.deepEqual(recentTracks[0], {
+  id: trackId, name: '晴天', artists: ['周杰伦'], artistIds: ['0025NhlN2yWrP4'], album: '叶惠美', albumId: '000MkMni19ClKG',
+  durationMs: 269000, coverUrl: 'https://y.gtimg.cn/music/photo_new/T002R300x300M000000MkMni19ClKG_5.jpg', playedAt: historySeconds * 1000
+});
+assert.equal(recentTracks[1].playedAt, (historySeconds - 2) * 1000);
+assert.ok(!Object.hasOwn(recentTracks[1], 'artistIds'));
+assert.deepEqual(recentClient.storageSnapshot(), {});
+for (const [data, expected] of [
+  [{ code: 0, data: { songList: [] } }, []], [{ code: 1000 }, { error: 'AUTH_EXPIRED' }],
+  [{ code: 0, data: {} }, { error: 'INVALID_RESPONSE' }]
+]) assert.deepEqual(create(session, null, 2, () => recentFixture(data)).call('feature.invoke', recentInput), expected);
+
+const durationInput = { feature: 'history', action: 'recordPlaybackDuration',
+  parameters: { songId: trackId, endedAtMs: historySeconds * 1000 + 123, playedDurationMs: 14230, timeSeconds: 999 } };
+const reportFixture = (ret, request, state) => {
+  if (state.stage === 'history-track') return fixtures.detail;
+  if (state.stage === 'history-cloud') {
+    assert.deepEqual(requestPayload(request).history, { module: 'music.musicasset.PlayRecentlyWrite', method: 'ReportPlayRecentlyInfo',
+      param: { data: [{ id: String(historySong.id), type: 2, lastTime: historySeconds, listenCnt: 1, auxillaryID: String(historySong.album.id) }] } });
+    assert.equal(request.headers.Cookie, session.cookie);
+    return { code: 0, history: { code: 0, data: { ret } } };
+  }
+  assert.equal(state.stage, 'history-listening');
+  const url = new URL(request.url);
+  assert.equal(url.origin + url.pathname, 'https://stat6.y.qq.com/pc/fcgi-bin/cgi_music_webreport.fcg');
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    Count: '1', Fqq: '123456', Fguid: historyStorage.guid, Ffromtag1: '10050', Ffromtag2: String(historySong.id),
+    Fsong_id: String(historySong.id), Fplay_time: '14', Fstart_time: String(historySeconds), Ftype: '3', Fversion: '1', Fid1: '0'
+  });
+  assert.equal(request.headers.Cookie, undefined);
+  return {};
+};
+for (const [ret, expected, requests] of [
+  [0, true, 3], [1, { error: 'UNAVAILABLE' }, 3], [undefined, { error: 'INVALID_RESPONSE' }, 3],
+  [1000, { error: 'AUTH_EXPIRED' }, 2]
+]) {
+  const client = create(session, null, 2, (request, state) => reportFixture(ret, request, state), historyStorage);
+  assert.deepEqual(client.call('feature.invoke', durationInput), expected);
+  assert.equal(client.requests.length, requests);
+}
+const tinyListen = create(session);
+assert.equal(tinyListen.call('feature.invoke', { ...durationInput, parameters: { ...durationInput.parameters, playedDurationMs: 999 } }), false);
+assert.equal(tinyListen.requests.length, 0);
+const wrongHistorySong = create(session, null, 2, () => ({ code: 0, detail: { code: 0, data: { track_info: { ...historySong, mid: 'other' } } } }));
+assert.deepEqual(wrongHistorySong.call('feature.invoke', durationInput), { error: 'INVALID_RESPONSE' });
+assert.equal(wrongHistorySong.requests.length, 1);
+for (const input of [recentInput, durationInput]) assert.deepEqual(create().call('feature.invoke', input), { error: 'AUTH_REQUIRED' });
+console.log('QQ history: authenticated cloud reads, real elapsed listening, cloud reports and identity checks passed offline.');
+
+for (const [period, date, expected] of [
+  ['week', '', { type: 2 }], ['week', '20261130', { type: 2, date: '20261130' }],
+  ['month', '202611', { type: 3, date: '202611' }], ['month', '', { type: 3 }]
+]) {
+  assert.deepEqual(rankModule(period, date), { module: 'music.individuation.ListenReportSvr', method: 'GetRank',
+    param: { uin: '', version: 'v2', token: '', ...expected } });
+}
+for (const [period, date] of [['all', ''], ['month', '202613'], ['month', '20261101'], ['week', '20260230'], ['week', '202610'], ['month', null]]) {
+  assert.equal(rankModule(period, date), null);
+}
+const rankedTracks = [{ track: historySong, listenCnt: 12 }, { track: { ...historySong, mid: 'other' }, listenCnt: 3 }];
+assert.deepEqual(rankTrackRows({ rank: rankedTracks }), rankedTracks.map(row => row.track));
+for (const rank of [null, []]) assert.deepEqual(rankTrackRows({ rank }), []);
+for (const invalid of [{}, { rank: {} }, { rank: [{ track: null, listenCnt: 1 }] }, { rank: [{ track: historySong, listenCnt: -1 }] }]) {
+  assert.equal(rankTrackRows(invalid), null);
+}
+
+{
+  const feature = (client, name, action, parameters = {}) => client.call('feature.invoke', { feature: name, action, parameters });
+  const station = { id: 101, title: 'Music', pic_url: 'https://y.gtimg.cn/test.jpg' };
+  const groups = [{ id: 49, title: 'Genre', list: [station, station, { ...station, id: 99, title: 'Personal' }] }];
+  const song = fixtures.detail.detail.data.track_info;
+  const client = create({}, null, 2, (request, state) => {
+    if (state.stage === 'station-tracks') {
+      assert.deepEqual(requestPayload(request).station.param, { id: 101, firstplay: 0, num: 9 });
+      return { code: 0, station: { code: 0, data: { id: 101, track_list: [song, song] } } };
+    }
+    return { code: 0, categories: { code: 0, data: { category: [] } }, stations: { code: 0, data: { radio_list: groups } } };
+  });
+  const feed = client.call('feed.discover', { categoryId: 'radio', offset: 0, limit: 30 });
+  assert.ok(feed.categories.some(category => category.id === 'radio'));
+  const cards = feed.sections[0].cards;
+  assert.equal(cards.length, 1);
+  const action = cards[0].target;
+  assert.equal(feature(client, action.feature, action.action, action.parameters).tracks[0].trackId, song.mid);
+  assert.deepEqual(feature(client, 'discovery', 'stationTracks', { id: 99 }), { error: 'INVALID_RESPONSE' });
+
+  const album = { albummid: song.album.mid, name: song.album.name, singer_list: song.singer };
+  const rows = [0, 1, 2].map(index => ({ ...album, name: 'Show ' + index }));
+  const shows = create({}, null, 2, (request, state) => {
+    const payload = requestPayload(request);
+    if (state.stage === 'podcast-search') {
+      assert.equal(payload.audio.param.search_type, 15);
+      return { code: 0, audio: { code: 0, data: { code: 0, meta: { sum: 10 }, body: { item_audio: rows } } } };
+    }
+    if (state.stage === 'podcast-episode') return fixtures.detail;
+    assert.equal(payload.episodes.param.albumMid, song.album.mid);
+    return { code: 0, episodes: { code: 0, data: { albumMid: song.album.mid, totalNum: 3, songList: [{ songInfo: song }] } },
+      show: { code: 0, data: { basicInfo: { albumMid: album.albummid, albumName: album.name }, singer: { singerList: song.singer } } } };
+  });
+  const page = feature(shows, 'podcasts', 'search', { offset: 1, limit: 3, query: 'Radio' });
+  assert.equal(page.podcasts[0].name, 'Show 1');
+  assert.equal(page.fetchedCount, 2);
+  const show = feature(shows, 'podcasts', 'podcastDetail', { id: page.podcasts[0].id });
+  assert.equal(show.podcast.id, song.album.mid);
+  assert.equal(show.podcast.programCount, 3);
+  assert.equal(show.programs[0].mainSongId, song.mid);
+  assert.equal(feature(shows, 'podcasts', 'podcastPrograms', { id: show.podcast.id, offset: 1 }).nextOffset, 2);
+  assert.equal(feature(shows, 'podcasts', 'podcastProgram', { id: song.mid }).radioId, show.podcast.id);
+
+  const cloud = create(session, null, 2, (request, state) => {
+    const params = requestPayload(request).files.param;
+    assert.equal(params.uin, '123456');
+    assert.equal(params.page_size, 100);
+    const record = { file_id: 'example-file-id', matched: 1, timestamp: 1700000000, song_info: song };
+    const first = Array.from({ length: 100 }, () => record);
+    first[98] = { file_id: 'private-key', filepath: '/private/path', filename: Buffer.from('我的文件.flac').toString('base64'), matched: 2 };
+    return { code: 0, files: { code: 0, data: { info_list: params.page_no === 1 ? first : [record],
+      page_no: params.page_no, page_size: 100, total: 101, has_more: params.page_no === 1 ? 1 : 0 } } };
+  });
+  assert.deepEqual(feature(create(), 'cloud', 'cloudSongs'), { error: 'AUTH_REQUIRED' });
+  const files = feature(cloud, 'cloud', 'cloudSongs', { offset: 98, limit: 200 });
+  assert.equal(files.nextOffset, 100);
+  assert.equal(files.hasMore, true);
+  assert.equal(files.songs[0].name, '我的文件.flac');
+  assert.equal(files.songs[0].trackId, null);
+  assert.equal(files.songs[1].trackId, song.mid);
+  assert.ok(!JSON.stringify(files).includes('private'));
+  assert.equal(feature(cloud, 'cloud', 'cloudSongs', { offset: files.nextOffset, limit: 200 }).hasMore, false);
+}
+
+// Social features share the production request dispatcher. All writes below target fixtures.
+{
+  const invoke = (client, feature, action, parameters = {}) => client.call('feature.invoke', { feature, action, parameters });
+  const wire = (key, data) => ({ code: 0, [key]: { code: 0, data } });
+  const ownerId = 'enc:' + OWNER_ENCRYPTED_UIN;
+  const comment = { CmId: 'fixture-comment', EncryptUin: 'fixture-author', SeqNo: '18446744073709551615', RankScore: '0.75',
+    Content: 'Hi &amp; bye', Nick: 'Author', Avatar: 'https://q.qlogo.cn/fixture', PubTime: 1700000000, PraiseNum: 2, IsPraised: 1, ReplyCnt: 3 };
+  const song = { contentId: trackId, contentType: 'track' };
+  const list = { SubCode: 0, CommentList: { Comments: [comment], HasMore: 1, Total: 80 } };
+  for (const [sortType, method] of [['recommended', 'GetRecCommentList'], ['hot', 'GetHotCommentList'], ['time', 'GetNewCommentList']]) {
+    const client = create({}, null, 2, (req, state) => {
+      if (state.stage === 'social-track-id') return fixtures.detail;
+      const module = requestPayload(req).social;
+      assert.equal(module.method, method); assert.equal(module.param.BizId, String(fixtures.detail.detail.data.track_info.id));
+      assert.equal(module.param.LastCommentSeqNo, comment.SeqNo); assert.equal(module.param.PageNum, 1);
+      return wire('social', list);
+    });
+    const page = invoke(client, 'social', 'comments', { ...song, sortType, pageNo: 2, cursor: comment.SeqNo });
+    assert.equal(page.cursor, comment.SeqNo); assert.equal(page.totalCount, 80); assert.equal(page.hasMore, true);
+    assert.deepEqual(page.comments[0], { commentId: 'fixture-comment', content: 'Hi & bye', time: 1700000000000, liked: true,
+      likedCount: 2, replyCount: 3, user: { id: 'enc:fixture-author', nickname: 'Author', avatarUrl: 'https://q.qlogo.cn/fixture' } });
+  }
+  const albumRead = create({}, null, 2, (req, state) => {
+    if (state.stage === 'social-album-id') return publicFixtures.album;
+    const { param } = requestPayload(req).social;
+    assert.equal(param.BizId, String(publicFixtures.album.album.data.basicInfo.albumID)); assert.equal(param.BizType, 2);
+    return wire('social', { CommentList: { Comments: null, HasMore: 0, Total: 0 } });
+  });
+  assert.deepEqual(invoke(albumRead, 'social', 'comments', { contentType: 'album', contentId: albumId, sortType: 'time' }).comments, []);
+  const floor = create({}, null, 2, () => wire('social', list));
+  const floorArgs = { ...song, parentCommentId: comment.CmId, limit: 20 };
+  const first = invoke(floor, 'social', 'floorComments', floorArgs);
+  invoke(floor, 'social', 'floorComments', { ...floorArgs, cursor: first.cursor });
+  assert.deepEqual(requestPayload(floor.requests.at(-1)).social.param, { RootCmId: comment.CmId, LastCommentSeqNo: comment.SeqNo,
+    LastRankScore: '0.75', PageSize: 20, PageNum: 1, RankType: 0, PicEnable: 1 });
+  assert.deepEqual(invoke(floor, 'social', 'floorComments', { ...floorArgs, parentCommentId: 'another-root', cursor: first.cursor }), { error: 'INVALID_RESPONSE' });
+  for (const liked of [true, false]) {
+    const client = create(session, null, 2, req => {
+      const call = requestPayload(req).social;
+      assert.deepEqual(call, { module: 'GlobalComment.GlobalCommentWriteServer', method: 'UpdateHotComment', param: { comment_id: comment.CmId, type: liked ? 3 : 4, uin: '123456' } });
+      return wire('social', { code: 0, subcode: 0 });
+    });
+    assert.equal(invoke(client, 'social', 'likeComment', { ...song, commentId: comment.CmId, liked }), true);
+  }
+  for (const [reply, response, expected] of [[false, { SubCode: 0, AddedCmId: 'added' }, true],
+    [true, { SubCode: 0, AddedCmId: 'reply' }, true], [false, { SubCode: 0 }, { error: 'UNAVAILABLE' }],
+    [false, { SubCode: 1, VerifyUrl: 'https://y.qq.com/verify' }, { error: 'VERIFICATION_REQUIRED' }]]) {
+    const client = create(session, null, 2, req => {
+      const call = requestPayload(req).social;
+      assert.equal(call.method, 'AddComment'); assert.deepEqual(call.param, { BizType: 3, BizId: '123', Content: 'hello', ...(reply ? { RepliedCmId: comment.CmId } : {}) });
+      return wire('social', response);
+    });
+    assert.deepEqual(invoke(client, 'social', 'sendComment', { contentType: 'playlist', contentId: '123', content: ' hello ', reply, commentId: comment.CmId }), expected);
+    assert.equal(client.requests.length, 1);
+  }
+  assert.equal(invoke(create(), 'social', 'shareLink', { resource: { kind: 'Song', id: trackId } }), 'https://y.qq.com/n/ryqq/songDetail/' + trackId);
+  assert.equal(invoke(create(), 'social', 'shareLink', { resource: { kind: 'Playlist', id: 'chart:7' } }), null);
+  assert.deepEqual(invoke(create(), 'social', 'likeComment', { ...song, commentId: comment.CmId, liked: true }), { error: 'AUTH_REQUIRED' });
+  const self = create(session, null, 2, (_req, state) => state.stage === 'social-membership' ? { code: 500 } : profile);
+  assert.equal(invoke(self, 'account', 'accountProfile').id, ownerId);
+  assert.equal(invoke(self, 'account', 'accountDetail', { userId: ownerId }).profile.id, ownerId);
+  assert.deepEqual(invoke(self, 'account', 'accountDetail', { userId: 'enc:other' }), { error: 'INVALID_RESPONSE' });
+  const listProfile = { ...profile, data: { ...profile.data, mymusic: [{ type: 1, id: '99887766', picurl: '//p.qpic.cn/from-profile' }] } };
+  const accountLists = rows => invoke(create(session, null, 2, (_, state) => state.stage === 'social-playlist-privacy'
+    ? listProfile : { ...ownCreated, data: { ...ownCreated.data, disslist: rows } }), 'account', 'accountPlaylists', { userId: ownerId }).playlists;
+  const [favorites, custom] = accountLists([
+    { ...ownCreated.data.disslist[0], dirid: '201', picurl: 'https://invalid.example/ignored', albumPicUrl: '//p.qpic.cn/favorite-art' },
+    { ...ownCreated.data.disslist[1], diss_name: '我喜欢', bigpicUrl: 'https://music-file.y.qq.com/custom-art' },
+  ]);
+  assert.deepEqual(favorites, { id: '123', name: 'Favorites', coverUrl: 'https://p.qpic.cn/favorite-art',
+    trackCount: 3, creatorId: ownerId, isLikedPlaylist: true });
+  assert.equal(custom.id, OWN_PLAYLIST_ID);
+  assert.equal(custom.coverUrl, 'https://music-file.y.qq.com/custom-art');
+  assert.equal(custom.isLikedPlaylist, undefined);
+  const bareFavorites = accountLists(ownCreated.data.disslist)[0];
+  assert.equal(bareFavorites.isLikedPlaylist, true);
+  assert.equal(bareFavorites.coverUrl, '');
+  assert.equal(accountLists([{ ...ownCreated.data.disslist[0], tid: '99887766' }])[0].coverUrl, 'https://p.qpic.cn/from-profile');
+  const locked = create(session, null, 2, () => ({ code: 0, data: { creator: { encrypt_uin: 'other', uin: '654321', diss_lock: 1 } } }));
+  assert.deepEqual(invoke(locked, 'account', 'accountPlaylists', { userId: 'enc:other' }), { error: 'PERMISSION_DENIED' });
+  assert.equal(locked.requests.length, 1);
+  const redacted = create(session, null, 2, (_, state) => state.stage === 'social-playlist-owner' ? profile :
+    { code: 0, data: { creator: { encrypt_uin: 'other', uin: '0', diss_lock: 1 } } });
+  assert.deepEqual(invoke(redacted, 'account', 'accountPlaylists', { userId: 'enc:other' }), { error: 'PERMISSION_DENIED' });
+  assert.equal(redacted.requests.length, 2);
+  const relations = create(session, null, 2, () => wire('social', { List: [{ Name: 'Follower', EncUin: 'other' }], HasMore: false }));
+  assert.equal(invoke(relations, 'account', 'accountConnections', { type: 'Followers', userId: ownerId }).users[0].id, 'enc:other');
+  const singers = Array.from({ length: 3 }, (_, i) => ({ MID: '0000000000000' + i, Name: 'Singer ' + i, EncUin: 'user' + i }));
+  const people = Array.from({ length: 4 }, (_, i) => ({ EncUin: 'user' + i, Name: 'User ' + i }));
+  function followingClient(singerRows, userRows, locked) {
+    return create(session, null, 2, req => {
+      const payload = requestPayload(req), response = { code: 0 };
+      for (const [key, rows, method] of [['singers', singerRows, 'GetFollowSingerList'], ['people', userRows, 'GetFollowUserList']]) {
+        const call = payload[key];
+        if (!call) continue;
+        assert.equal(call.method, method); assert.equal(call.param.HostUin, OWNER_ENCRYPTED_UIN);
+        const { From, Size } = call.param;
+        response[key] = { code: 0, data: { Total: rows.length, List: rows.slice(From, From + Size),
+          HasMore: From + Size < rows.length, LockFlag: locked === key ? 1 : 0 } };
+      }
+      return response;
+    });
+  }
+  const followingPage = (client, offset) => invoke(client, 'account', 'accountConnections',
+    { type: 'Following', userId: ownerId, offset, pageSize: 2 });
+  const onlySinger = followingClient(singers.slice(0, 1), []);
+  const one = followingPage(onlySinger, 0);
+  assert.equal(one.users[0].artistId, singers[0].MID); assert.equal(one.users.length, 1); assert.equal(one.hasMore, false);
+  assert.equal(onlySinger.requests.length, 1);
+  const mixed = followingClient(singers, people), all = [];
+  let followingOffset = 0;
+  while (true) {
+    const page = followingPage(mixed, followingOffset);
+    assert.ok(page.users.length <= 2 && page.nextOffset > followingOffset);
+    all.push(...page.users); followingOffset = page.nextOffset;
+    if (!page.hasMore) break;
+    assert.ok(followingOffset < singers.length + people.length);
+  }
+  assert.deepEqual(all.map(user => user.id), [...singers.map(row => 'artist:' + row.MID), ...people.map(row => 'enc:' + row.EncUin)]);
+  for (const locked of ['people', 'singers']) {
+    assert.deepEqual(followingPage(followingClient(singers, people, locked), 0), { error: 'PERMISSION_DENIED' });
+  }
+  const peer = { encrypt_uin: 'other', uin: '456789', nick: 'Peer' }, peerId = 'enc:other';
+  const conversation = { session_id: 'chat', user: peer, sort_time: 1700000000, new_msg_cnt: 1, new_msg: { meta_data: { content: 'one' } } };
+  const msg = { id: 'm1', from_user: peer, time: 1700000000, sequence: 1, meta_data: { content: 'one' } };
+  const im = create(session, null, 2, req => {
+    const call = requestPayload(req).social;
+    if (call.method === 'GetFriendList') return wire('social', { Friends: [{ EncryptUin: 'other', UserName: 'Peer' }], HasMore: 0 });
+    if (call.method === 'GetSessionList') return wire('social', { subcode: 0, sessions: [conversation] });
+    if (call.method === 'GetMessage') {
+      assert.equal(call.param.user_id, 'other'); return wire('social', { subcode: 0, session: conversation, messages: [msg] });
+    }
+    assert.equal(call.method, 'SendMessageAsync'); assert.equal(call.param.user_id, '456789'); assert.equal(call.param.msg_type, 0);
+    assert.match(call.param.client_key, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(call.param.meta_data.content, 'Hello'); assert.equal(call.param.session_id, 'chat');
+    return wire('social', { reason: 0, session: conversation, messages: [{ id: 'm2', result: 0, client_key: call.param.client_key }] });
+  });
+  assert.equal(invoke(im, 'messages', 'privateConversations')[0].fromUser.id, peerId);
+  assert.equal(invoke(im, 'messages', 'privateMessages', { userId: peerId })[0].payload.text, 'one');
+  assert.equal(invoke(im, 'messages', 'messageContacts', { userId: ownerId, pageSize: 100 }).contacts[0].id, peerId);
+  assert.equal(invoke(im, 'messages', 'sendPrivateText', { userIds: [peerId], message: 'Hello' }), true);
+  const wrongPeer = create(session, null, 2, () => wire('social', { subcode: 0, session: conversation, messages: [] }));
+  assert.deepEqual(invoke(wrongPeer, 'messages', 'sendPrivateText', { userIds: ['enc:different'], message: 'Hello' }), { error: 'UNAVAILABLE' });
+  assert.equal(wrongPeer.requests.length, 1);
+  const unmatched = create(session, null, 2, () => wire('social', { subcode: 0, messages: [msg] }));
+  assert.deepEqual(invoke(unmatched, 'messages', 'privateMessages', { userId: peerId }), { error: 'INVALID_RESPONSE' });
+  const login = create(session, null, 2, () => profile);
+  assert.equal(invoke(login, 'login', 'importCookie', { cookie: session.cookie + '; unrelated=ignored' }).authenticated, true);
+  assert.deepEqual(invoke(login, 'login', 'exportSession'), { label: 'QQ Music Cookie', value: session.cookie });
+  assert.ok(!login.storageSnapshot().cookie.includes('unrelated'));
+  const invalidImport = create(session, null, 2, () => ({ code: 1000 }), legacyStorage);
+  assert.deepEqual(invoke(invalidImport, 'login', 'importCookie', { cookie: 'uin=999; qqmusic_key=bad' }), { error: 'AUTH_EXPIRED' });
+  assert.deepEqual(invalidImport.storageSnapshot(), legacyStorage);
+}
+console.log('QQ social: comment ordering and moderation, profile privacy, messaging acknowledgements and atomic cookie import passed offline.');
+
+{
+  const song = fixtures.detail.detail.data.track_info;
+  const media = song.file.media_mid;
+  for (const [slot, prefix, ext, mime] of [[2, 'Q001', '.flac', 'audio/flac'], [6, 'Q003', '.ogg', 'audio/ogg']]) {
+    const sample = structuredClone(fixtures.detail);
+    const sizes = Array(7).fill(0);
+    sizes[slot] = 1234567;
+    sample.detail.data.track_info.file.size_new = sizes;
+    const filename = prefix + media + ext;
+    const player = playback({ midurlinfo: [{ songmid: song.mid, filename, purl: filename }] }, session, sample);
+    assert.ok(player.call('playback.qualities', { trackId: song.mid }).includes('sky'));
+    const resource = player.call('playback.resolve', { trackId: song.mid, quality: 'sky' });
+    assert.equal(resource.mimeType, mime);
+    assert.equal(resource.contentLength, 1234567);
+    assert.equal(requestPayload(player.requests.at(-1)).playback.param.filename[0], filename);
+  }
+  const lookup = { feature: 'playback', action: 'alternateVersion', parameters: { trackId: song.mid } };
+  const filename = 'M500' + media + '.mp3';
+  const candidate = { ...song, mid: 'anotherMid', file: { media_mid: 'anotherFile' } };
+  const playable = { songmid: candidate.mid, filename: 'M500anotherFile.mp3', purl: 'M500anotherFile.mp3', result: 0 };
+  const denied = { songmid: song.mid, result: 104003, purl: '' };
+  for (const [original, version, expected] of [
+    [denied, playable, candidate.mid],
+    [{ ...denied, result: 0, purl: filename, filename }, playable, null],
+    [{ ...denied, result: 0 }, playable, null],
+    [denied, { ...playable, is_trial: 1 }, null],
+    [denied, { ...playable, filename: 'O802anotherFile.ogg', purl: 'O802anotherFile.ogg' }, null],
+    [denied, { ...playable, songmid: song.mid }, null],
+    [denied, { ...playable, filename, purl: filename }, null],
+    [denied, { ...playable, ekey: 'encrypted' }, null],
+  ]) {
+    const client = create(session, null, 2, (request, state) => {
+      const body = requestPayload(request);
+      if (state.stage === 'alternate-list') {
+        assert.equal(body.versions.method, 'GetOtherVersionSongs');
+        assert.deepEqual(body.versions.param, { songmid: song.mid });
+        return { code: 0, origin: { code: 0, data: { track_info: song } },
+          versions: { code: 0, data: { id: 10001, versionList: [song, candidate, candidate] } } };
+      }
+      assert.equal(state.stage, 'alternate-keys');
+      assert.deepEqual(body.keys.param.songmid, [song.mid, candidate.mid]);
+      assert.equal(request.headers.Cookie, session.cookie);
+      return { code: 0, keys: { code: 0, data: { midurlinfo: [original, version] } } };
+    });
+    const output = client.call('feature.invoke', lookup);
+    assert.equal(output?.trackId ?? null, expected);
+    assert.ok(!output || !output.hasAlternateVersion);
+  }
+  assert.deepEqual(create().call('feature.invoke', lookup), { error: 'AUTH_REQUIRED' });
+  const encoded = 'ab'.repeat(32);
+  const lyricClient = create({}, null, 2, (request, state) => {
+    if (state.stage === 'lyrics-detail') return fixtures.detail;
+    const modules = requestPayload(request);
+    assert.equal(modules.lyric.param.qrc, 0);
+    assert.equal(modules.words.param.qrc, 1);
+    assert.equal(modules.lyric.param.roma, 1);
+    assert.equal(modules.words.param.songMID, song.mid);
+    return { code: 0, lyric: { code: 0, data: { songID: song.id, lyric: '[00:01]Line', trans: '[00:01]Translation', roma: encoded } },
+      words: { code: 0, data: { songID: song.id, lyric: encoded, qrc_t: 1 } } };
+  });
+  assert.deepEqual(lyricClient.call('lyrics.get', { trackId: song.mid }), {
+    text: '[00:01]Line', translation: '[00:01]Translation', encodedQrc: encoded, encodedRomanization: encoded
+  });
+  const multibyte = '[00:01]' + '曲🎵"'.repeat(3600);
+  const translated = '[00:01]' + '譯\n'.repeat(4200);
+  for (const [words, roma, keepsWords, keepsRoma] of [
+    ['ab'.repeat(69000), 'ab'.repeat(69000), true, false],
+    ['ab'.repeat(131072), 'ab'.repeat(8), false, true],
+  ]) {
+    const large = create({}, null, 2, (request, state) => state.stage === 'lyrics-detail' ? fixtures.detail : { code: 0,
+      lyric: { code: 0, data: { songID: song.id, lyric: multibyte, trans: translated, roma } },
+      words: { code: 0, data: { songID: song.id, lyric: words, qrc_t: 1 } }
+    });
+    const result = large.call('lyrics.get', { trackId: song.mid });
+    assert.equal(result.text, multibyte);
+    assert.equal(result.translation, translated);
+    assert.equal(Boolean(result.encodedQrc), keepsWords);
+    assert.equal(Boolean(result.encodedRomanization), keepsRoma);
+    assert.ok(Buffer.byteLength(JSON.stringify({ result, storage: large.storageSnapshot() })) <= 256 * 1024);
+  }
+}
+
+{
+  for (const [action, type, host] of [['webLogin', '1', 'graph.qq.com'], ['wechatWebLogin', '2', 'open.weixin.qq.com']]) {
+    const client = create(session, null, 2, (request, state) => {
+      assert.equal(state.stage, 'import-cookie-profile');
+      assert.equal(request.headers.Cookie.includes('old-key'), false);
+      assert.equal(request.headers.Cookie.includes('p_skey'), false);
+      return { code: 0, data: { creator: { uin: 2468, encrypt_uin: 'test_owner', nick: 'Fixture' } } };
+    });
+    const invoke = args => client.call('feature.invoke', { feature: 'login', action, parameters: args });
+    const start = invoke({});
+    const recipe = start.hostEffect.parameters;
+    assert.equal(start.hostEffect.type, 'web.auth');
+    assert.equal(new URL(recipe.url).host, host);
+    const redirect = new URL(new URL(recipe.url).searchParams.get('redirect_uri'));
+    assert.equal(redirect.origin + redirect.pathname, 'https://y.qq.com/portal/wx_redirect.html');
+    assert.equal(redirect.searchParams.get('login_type'), type);
+    assert.equal(recipe.freshProfile, true);
+    assert.deepEqual(recipe.cookieHosts, ['y.qq.com']);
+    assert.equal(recipe.cookieNames.includes('p_skey'), false);
+    const resume = effect => invoke({ $continuation: { state: start.continuation, effect } });
+    assert.deepEqual(resume({ ok: false, code: 'CANCELLED' }), { error: 'CANCELLED' });
+    assert.deepEqual(resume({ ok: true, result: { cookies: { qqmusic_uin: '2468' } } }), { error: 'AUTH_REQUIRED' });
+    assert.equal(client.requests.length, 0);
+    const cookies = { qqmusic_uin: '2468', qqmusic_key: type === '1' ? 'fixture-key' : 'W_Xfixture-key', login_type: type, p_skey: 'not-copied' };
+    const done = resume({ ok: true, result: { cookies } });
+    assert.equal(done.authenticated, true);
+    assert.equal(done.accountId, 'enc:test_owner');
+    assert.equal(client.storageSnapshot().cookie.includes('not-copied'), false);
+  }
+}

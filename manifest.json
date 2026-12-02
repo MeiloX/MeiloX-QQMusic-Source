@@ -3,12 +3,13 @@
   "providerId": "qqmusic",
   "name": "QQ 音乐",
   "author": "MeiloX contributors",
-  "version": "0.4.1",
+  "version": "0.6.0",
   "apiVersion": 2,
   "entry": "index.js",
   "capabilities": [
     "catalog.search",
     "catalog.track",
+    "catalog.tracks",
     "lyrics.get",
     "playback.resolve",
     "playback.qualities",
@@ -36,7 +37,9 @@
     "playlist.delete",
     "playlist.addTracks",
     "playlist.removeTracks",
-    "feature.invoke"
+    "playlist.reorderTracks",
+    "feature.invoke",
+    "links.resolve"
   ],
   "permissions": {
     "network": [
@@ -53,7 +56,8 @@
       "qqmusic.qrLogin"
     ],
     "effects": [
-      "sdk.call"
+      "sdk.call",
+      "web.auth"
     ]
   },
   "config": [
@@ -70,7 +74,7 @@
       "required": false
     }
   ],
-  "description": "支持 QQ 音乐首页、发现、歌曲/歌单/专辑/歌手搜索及详情。使用 QQ、微信或 QQ 音乐扫码登录，访问本人账号、媒体库和收藏。播放以 QQ 音乐当前账号授权为准。",
+  "description": "支持 QQ 音乐个性化推荐、电台、播客、歌词、评论和分享链接。登录后可访问个人媒体库、云盘、听歌统计和私信。",
   "searchTypes": [
     "track",
     "playlist",
@@ -84,16 +88,84 @@
   ],
   "features": {
     "discovery": [
-      "searchSuggestions"
+      "searchSuggestions",
+      "dailySongs",
+      "personalRadio",
+      "searchDiscovery",
+      "searchCategories",
+      "searchHot",
+      "topLists",
+      "playlistCategories",
+      "stationTracks"
     ],
     "login": [
       "appQrLogin",
       "sessionState",
-      "logout"
+      "logout",
+      "importCookie",
+      "exportSession",
+      "webLogin",
+      "wechatWebLogin"
+    ],
+    "stats": [
+      "recentSongs",
+      "listeningStatsReport",
+      "userPlayRecords",
+      "userPlayRecordPeriods",
+      "userPlayRecordPage"
+    ],
+    "history": [
+      "recordPlaybackDuration"
+    ],
+    "account": [
+      "accountProfile",
+      "accountDetail",
+      "accountPlaylists",
+      "accountConnections",
+      "setArtistFollowed"
+    ],
+    "social": [
+      "shareLink",
+      "comments",
+      "floorComments",
+      "sendComment",
+      "likeComment",
+      "songWiki"
+    ],
+    "messages": [
+      "privateConversations",
+      "privateMessages",
+      "messageContacts",
+      "sendPrivateText"
+    ],
+    "cloud": [
+      "cloudSongs"
+    ],
+    "podcasts": [
+      "search",
+      "podcastDetail",
+      "podcastPrograms",
+      "podcastProgram"
+    ],
+    "playback": [
+      "alternateVersion"
     ]
   },
   "featureRoutes": [
-    "account/login"
+    "account/login",
+    "everyday",
+    "history",
+    "account/home",
+    "account/connections",
+    "account/listening_stats",
+    "comment",
+    "private_messages",
+    "private_message",
+    "message_contacts",
+    "cloud_music",
+    "podcast",
+    "song_wiki",
+    "account/listening_rank"
   ],
   "sessionKeys": [
     "cookie",
@@ -119,10 +191,66 @@
   },
   "concurrentReadFeatures": {
     "discovery": [
-      "searchSuggestions"
+      "searchSuggestions",
+      "dailySongs",
+      "personalRadio",
+      "searchDiscovery",
+      "searchCategories",
+      "searchHot",
+      "topLists",
+      "playlistCategories",
+      "stationTracks"
     ],
     "login": [
       "sessionState"
+    ],
+    "stats": [
+      "recentSongs",
+      "listeningStatsReport",
+      "userPlayRecords",
+      "userPlayRecordPeriods",
+      "userPlayRecordPage"
+    ],
+    "account": [
+      "accountProfile",
+      "accountDetail",
+      "accountPlaylists",
+      "accountConnections"
+    ],
+    "social": [
+      "shareLink",
+      "comments",
+      "floorComments",
+      "songWiki"
+    ],
+    "messages": [
+      "privateConversations",
+      "privateMessages",
+      "messageContacts"
+    ],
+    "cloud": [
+      "cloudSongs"
+    ],
+    "podcasts": [
+      "search",
+      "podcastDetail",
+      "podcastPrograms",
+      "podcastProgram"
+    ],
+    "playback": [
+      "alternateVersion"
     ]
-  }
+  },
+  "catalogBatchSize": 100,
+  "linkHosts": [
+    "y.qq.com",
+    "i.y.qq.com",
+    "i2.y.qq.com",
+    "c.y.qq.com",
+    "c6.y.qq.com"
+  ],
+  "concurrentReadOperations": [
+    "catalog.tracks",
+    "links.resolve"
+  ]
 }

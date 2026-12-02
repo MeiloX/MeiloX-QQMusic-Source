@@ -2,11 +2,11 @@
 
 A standalone source plugin for [MeiloX](https://github.com/NEORUAA/MeiloX).
 
-QQ Music home recommendations, discovery categories and charts, track/playlist/
-album/artist search, collection details, lyrics, and personal account/library access.
-Favorites, followed artists, playlist creation/editing/deletion, and adding/removing
-tracks use the website's own contracts. Playlist edits require confirmed ownership.
-Reordering and cover uploads are not declared.
+QQ Music recommendations, radio, search, podcasts, lyrics and personal library for MeiloX.
+Signed-in listeners can view their activity and cloud library, manage playlists, read and
+reply to comments, and use private text conversations. The source verifies playlist
+ownership before editing. Creating a private playlist and reordering a complete playlist
+use QQ Music's visibility and sequence settings.
 
 Version 0.3 adapts the MIT-licensed [qmweb-sign](https://github.com/jixunmoe/qmweb-sign)
 AG1 protocol with synchronous SHA-1/AES-GCM and binary response decoding. The source
@@ -53,6 +53,42 @@ inactive until it is edited. MeiloX encrypts the app credential and legacy
 configuration in source storage. Website account and library calls use the
 issued credential with QQ Music's legacy cookie names.
 
+Web and WeChat sign-in open QQ Music’s authorization flow through the host’s
+`web.auth` effect. Cookie import and successful web sign-in verify the candidate
+account before replacing the saved session.
+
+## Personalized home
+
+After sign-in, **每日30首** opens the day's playlist from QQ Music. **猜你喜欢**
+previews tracks from the account's personal station. Tap a song to play it or
+open **私人电台** for continuous playback. **相似歌曲电台** starts from a recent track. Swipe the top row to browse the
+account's **新发风向** release mix, weekly listening chart and last month's
+listening chart when QQ supplies them. A dated chart always opens that month's
+ranking. Empty charts are hidden. The account's **我的听歌排行** page also lets you
+browse the weeks and months retained by QQ Music. It opens on the current
+period and displays play counts for the dates you select.
+
+**最近播放** opens listening history. **我喜欢** opens the account's favorites
+playlist, and a followed artist's card opens their artist page. Signed-out
+listeners can browse public recommendations, new songs and albums.
+
+When a QQ track finishes or the listener changes tracks, MeiloX sends the
+listened time to QQ Music and updates the account's recent songs. Paused time
+and seeking do not count toward the reported duration. This requires a host
+that supports the `history.recordPlaybackDuration` action independently.
+
+## Discovery, library and account
+
+- Search offers hot queries, playlist categories, charts and podcast search. Stations
+  open a playable queue. Podcasts open a show with paginated episodes.
+- The song information page includes tags, related songs and playlists. QQ Music links
+  open their track, artist, album, playlist or chart in the source.
+- The cloud library lists the account's files. Entries matched to the catalog can play.
+- Listening reports show the date range supplied by QQ. Weekly and monthly rankings open
+  on the account page. Partial months use their available dates.
+- Supported tracks, albums and playlists offer comments, replies and likes. Private
+  messages use the current account's QQ Music conversations and text receipts.
+
 ## Playback
 
 Playback uses QQ Music's Android stream API for App sessions and the website API
@@ -66,6 +102,10 @@ requires a complete DNS-label boundary and excludes the apex `stream.qqmusic.qq.
 Returned audio stays HTTPS, with the existing port, redirect and credential controls.
 Absolute playback URLs keep their original approved host.
 
+When available, the lyric response includes word timing, translation and pronunciation.
+Supported audio formats include surround playback when QQ Music offers it for the track
+and account. The alternate-version action checks a different recording for full playback.
+
 ## Development
 
 Node.js 20.19+ and Python 3 are required. Dependencies are pinned in the lockfile.
@@ -77,7 +117,7 @@ npm test
 python3 package.py
 ```
 
-Edit `src/adapter.js` and `src/transport.js`; `index.js` is the generated, standalone
+Edit the modules in `src/`; `index.js` is the generated, standalone
 entry. The ZIP includes only manifest, bundled JavaScript, LICENSE, and NOTICE.
 The entry is checked against the SDK's 256 KiB limit.
 
