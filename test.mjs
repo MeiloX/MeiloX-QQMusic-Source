@@ -540,6 +540,7 @@ function privateResponse(request, state) {
   requestsFor.push({ request, state });
   const envelope = data => ({ code: 0, [state.key]: { code: 0, data } });
   if (state.stage === 'account' || state.stage === 'liked-profile' || state.stage === 'owner-profile') return profile;
+  if (state.stage === 'account-membership') return envelope({ infoMap: { '123456': { iVipFlag: 0, iCurLevel: 4 } } });
   if (state.stage === 'liked-metadata') {
     const param = requestPayload(request).playlist.param;
     assert.equal(param.disstid, 99887766);
@@ -569,7 +570,7 @@ function privateResponse(request, state) {
 }
 const personal = create(session, null, 2, privateResponse);
 assert.deepEqual(personal.call('account.get', {}), { accountId: 'enc:' + OWNER_ENCRYPTED_UIN, displayName: 'Fixture account', avatarUrl: 'https://q.qlogo.cn/fixture' });
-const profileRequest = new URL(personal.requests.at(-1).url);
+const profileRequest = new URL(personal.requests[0].url);
 assert.equal(profileRequest.hostname, 'c.y.qq.com');
 assert.equal(profileRequest.pathname, '/rsc/fcgi-bin/fcg_get_profile_homepage.fcg');
 assert.equal(profileRequest.searchParams.get('userid'), '0');
@@ -578,6 +579,30 @@ assert.equal(profileRequest.searchParams.get('loginUin'), '123456');
 assert.equal(profileRequest.searchParams.get('uin'), '123456');
 assert.equal(profileRequest.searchParams.get('cv'), '4747474');
 assert.equal(profileRequest.searchParams.get('g_tk'), '510355573');
+assert.deepEqual(requestPayload(personal.requests[1]).membership, {
+  module: 'userInfo.VipQueryServer', method: 'SRFVipQuery_V2', param: { uin_list: ['123456'] },
+});
+assert.equal(personal.requests[1].errorResponse, true);
+for (const [flags, label, iconPath] of [
+  [{ HugeVip: 1, HugeYearFlag: 1, iVipFlag: 1, iSuperVip: 1, iCurLevel: 7 }, '年费超级会员 Lv.7', 'svip/2x/nsvip7'],
+  [{ iVipFlag: 1, iSuperVip: 1, iYearFlag: 1, iCurLevel: '5' }, '年费绿钻豪华版 Lv.5', 'vip/2x/nsvip5'],
+  [{ iVipFlag: '1', iCurLevel: 3 }, '绿钻 Lv.3', 'vip/2x/vip3'],
+  [{ ieight: 1, itwelve: 1, FfbLevel: 2, Ffbyear: 1 }, '年费豪华付费包 Lv.2', 'pay/2x/yssui2'],
+  [{ ieight: 1, FfbLevel: 2 }, '付费音乐包 Lv.2', 'pay/2x/sui2'],
+  [{ iVipFlag: 1 }, '绿钻'],
+  [{ iVipFlag: 0, iCurLevel: 9, iYearFlag: 1 }],
+  [{ iVipFlag: 0, iSuperVip: 1, iYearFlag: 1, iCurLevel: 5 }],
+  [{ ieight: 0, itwelve: 1, Ffbyear: 1, FfbLevel: 3 }],
+  [{ HugeVip: 1, iVipFlag: 0, iCurLevel: 3 }, '超级会员 Lv.3', 'svip/2x/svip3'],
+  [{ iSuperVip: 1, ieight: 1, FfbLevel: 1 }, '付费音乐包 Lv.1', 'pay/2x/sui1'],
+]) {
+  const account = create(session, null, 2, (_request, state) => state.stage === 'account' ? profile :
+    { code: 0, membership: { code: 0, data: { infoMap: { '123456': flags, '654321': { HugeVip: 1 } } } } });
+  const expected = iconPath ? { label, iconUrl: 'https://y.qq.com/mediastyle/lv-icon/v10/' + iconPath + '.png' } : label ? { label } : undefined;
+  assert.deepEqual(account.call('account.get', {}).membership, expected);
+}
+const missingVip = create(session, null, 2, (_request, state) => state.stage === 'account' ? profile : { code: 1000 });
+assert.equal(missingVip.call('account.get', {}).displayName, 'Fixture account');
 for (const [config, expectedUin] of [
   [{ cookie: 'uin=o000123456; qqmusic_key=fixture%40key' }, '123456'],
   [{ cookie: 'uin=o123456; wxopenid=fixture-openid; wxuin=123456789012345678; qm_keyst=fixture-wechat-key' }, '123456789012345678'],

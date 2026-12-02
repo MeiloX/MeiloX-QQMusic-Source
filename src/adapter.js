@@ -536,6 +536,37 @@ import { sha1 } from '@noble/hashes/legacy.js';
     return cgi('/rsc/fcgi-bin/fcg_get_profile_homepage.fcg', { cid: 205360838, ct: 20, userid: 0, reqfrom: 1, reqtype: 0, needNewCode: 0 },
       Object.assign({}, state, { selfProfile: true, sessionTag: sessionTag(context) }), context);
   }
+  function membershipBadge(info) {
+    if (!object(info)) return undefined;
+    // Match the QQ Music web client's active flags and official v10 badge assets.
+    let label, kind, filename, annual;
+    let level = statusCode(info.iCurLevel);
+    if (statusCode(info.HugeVip) === 1) {
+      label = '超级会员';
+      kind = filename = 'svip';
+      annual = statusCode(info.HugeYearFlag) === 1;
+    } else if (statusCode(info.iVipFlag) === 1) {
+      const deluxe = statusCode(info.iSuperVip) === 1;
+      label = deluxe ? '绿钻豪华版' : '绿钻';
+      kind = 'vip';
+      filename = deluxe ? 'svip' : 'vip';
+      annual = statusCode(info.iYearFlag) === 1;
+    } else if (statusCode(info.ieight) === 1) {
+      const deluxe = statusCode(info.itwelve) === 1;
+      label = deluxe ? '豪华付费包' : '付费音乐包';
+      kind = 'pay';
+      filename = deluxe ? 'ssui' : 'sui';
+      annual = statusCode(info.Ffbyear) === 1;
+      level = statusCode(info.FfbLevel);
+    } else return undefined;
+    const badge = { label: (annual ? '年费' : '') + label };
+    if (level > 0) {
+      badge.label += ' Lv.' + level;
+      const annualPrefix = annual ? (filename === 'ssui' ? 'y' : 'n') : '';
+      badge.iconUrl = 'https://y.qq.com/mediastyle/lv-icon/v10/' + kind + '/2x/' + annualPrefix + filename + level + '.png';
+    }
+    return badge;
+  }
   function appLoginContext(context, credential) {
     return Object.assign({}, context, { storage: Object.assign(protocolStorage(context), {
       appSession: JSON.stringify(credential), manualCookieTag: manualCookieTag(context)
@@ -790,6 +821,11 @@ import { sha1 } from '@noble/hashes/legacy.js';
     }
     if (state.sessionTag && state.sessionTag !== sessionTag(context)) return authError(context);
     const data = readResponse(response, state.key, context, state.allowEmpty, state.ag1);
+    if (state.stage === 'account-membership') {
+      const membership = membershipBadge(data.infoMap?.[account(context).uin]);
+      if (membership) state.profile.membership = membership;
+      return finish(state.profile, state);
+    }
     if (data.error) {
       if (state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (state.stage === 'suggestions') return fallbackSuggestions(state, context);
@@ -953,7 +989,14 @@ import { sha1 } from '@noble/hashes/legacy.js';
     if (state.stage === 'account' || state.stage === 'liked-profile') {
       const owner = profileOwner(data, context, state);
       if (!owner || typeof data.creator.nick !== 'string' || !data.creator.nick.trim()) return failure('INVALID_RESPONSE');
-      if (state.stage === 'account') return finish({ accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) }, state);
+      if (state.stage === 'account') {
+        const profile = { accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) };
+        const membership = request('membership', 'userInfo.VipQueryServer', 'SRFVipQuery_V2', { uin_list: [owner.uin] },
+          Object.assign({}, state, { stage: 'account-membership', profile }), context, false);
+        if (!membership.request) return finish(profile, state);
+        membership.request.errorResponse = true;
+        return membership;
+      }
       if (!Array.isArray(data.mymusic)) return failure('INVALID_RESPONSE');
       const favorite = data.mymusic.find(function (value) { return value && Number(value.type) === 1; });
       const favoriteId = positiveId(favorite && favorite.id);
