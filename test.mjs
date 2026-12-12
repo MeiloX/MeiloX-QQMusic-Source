@@ -283,7 +283,8 @@ const nativePlaybackDevice = { installationId: '0'.repeat(32), osVersion: '16', 
 const nativeRow = { songmid: trackId, filename: file, purl: file + '?fixture=1', result: 0 };
 const exactMusicIdRequest = encodeAndroidRequest('music.login.LoginServer', 'Login', { musicid: nativePlaybackSession.musicId }, nativePlaybackDevice);
 assert.ok(exactMusicIdRequest.body.includes('"musicid":123456789012345678}'));
-function nativePlayback(vkey = { midurlinfo: [nativeRow] }, dispatch = { sip: ['https://native.stream.qqmusic.qq.com/'] }) {
+function nativePlayback(vkey = { midurlinfo: [nativeRow] }, dispatch = { sip: ['https://native.stream.qqmusic.qq.com/'] },
+  song = qualityDetail.detail.data.track_info) {
   return create({}, null, 2, (request, state) => {
     const { req_0, comm } = requestPayload(request);
     assert.equal(request.url, 'https://u.y.qq.com/cgi-bin/musicu.fcg');
@@ -301,7 +302,7 @@ function nativePlayback(vkey = { midurlinfo: [nativeRow] }, dispatch = { sip: ['
     let data;
     switch (req_0.method) {
       case 'GetSession': data = { session: { uid: 1234567890, sid: 'fixtureSid' } }; break;
-      case 'CgiGetTrackInfo': data = { tracks: [{ ...qualityDetail.detail.data.track_info, type: 1 }] }; break;
+      case 'CgiGetTrackInfo': data = { tracks: [{ ...song, type: 1 }] }; break;
       case 'UrlGetVkey': data = vkey; break;
       case 'GetCdnDispatch': data = dispatch; break;
     }
@@ -334,6 +335,36 @@ for (const row of [{ result: 104003, purl: '' }, { ekey: 'unexpectedEncryptedMar
 const foreignAppAudio = nativePlayback({ midurlinfo: [{ ...nativeRow, purl: 'https://foreign.example/' + file }] });
 assert.deepEqual(foreignAppAudio.call('playback.resolve', { trackId }), { error: 'UNSUPPORTED' });
 assert.equal(foreignAppAudio.requests.length, 3);
+for (const [quality, sizeIndex, variantIndex, prefix, extension] of [
+  ['jymaster', 0, 3, 'AI00', '.flac'], ['jyeffect', 1, 4, 'Q000', '.flac'],
+  ['sky', 2, 4, 'Q001', '.flac'], ['sky', 6, 24, 'Q003', '.ogg'],
+]) {
+  const song = structuredClone(qualityDetail.detail.data.track_info);
+  song.file.size_new = Array(7).fill(0);
+  song.file.size_new[sizeIndex] = 12000001;
+  song.vs = Array(25).fill('');
+  song.vs[0] = '0000preview000';
+  song.vs[variantIndex] = '0000variant000';
+  const filename = prefix + song.vs[variantIndex] + extension;
+  const selected = nativePlayback({ midurlinfo: [{ ...nativeRow, filename, purl: filename }] }, undefined, song);
+  const resource = selected.call('playback.resolve', { trackId, quality });
+  assert.equal(resource.quality, quality);
+  assert.equal(resource.contentLength, song.file.size_new[sizeIndex]);
+  assert.deepEqual(requestPayload(selected.requests[2]).req_0.param.filename, [filename]);
+  const mismatch = nativePlayback({ midurlinfo: [{ ...nativeRow, filename, purl: prefix + mediaMid + extension }] }, undefined, song);
+  assert.equal(mismatch.call('playback.resolve', { trackId, quality }).error, 'INVALID_RESPONSE');
+}
+const aacSong = structuredClone(qualityDetail.detail.data.track_info);
+aacSong.file.size_128mp3 = 0;
+aacSong.file.size_96aac = 123456;
+for (const [filename, sizeKey] of [[aacFile, 'size_96aac'], [aacFile.replace('C400', 'C200'), 'size_48aac']]) {
+  const aacOnly = nativePlayback({ midurlinfo: [{ ...nativeRow, filename, purl: filename }] }, undefined, aacSong);
+  const resource = aacOnly.call('playback.resolve', { trackId, quality: 'standard' });
+  assert.equal(resource.mimeType, 'audio/mp4');
+  assert.equal(resource.contentLength, aacSong.file[sizeKey]);
+  assert.deepEqual(requestPayload(aacOnly.requests[2]).req_0.param.filename, [filename]);
+  aacSong.file[sizeKey] = 0;
+}
 
 // API2 exercises captured public metadata and synthetic private-account responses.
 // This runner never makes network calls or writes to a QQ account.
@@ -885,9 +916,12 @@ function privateResponse(request, state) {
   if (state.stage === 'saved') return envelope(state.type === 'artist' ? { map_singer_status: { [state.id]: 1 } } : { m_fan: { [state.id]: 1 } });
   if (state.stage === 'created') return envelope({ result: { tid: 1122334455, dirId: 9 } });
   if (state.stage === 'owned-update-detail') return ownPlaylist;
-  if (state.stage === 'playlist-song-details') return { code: 0, song0: fixtures.detail.detail };
+  if (state.stage === 'playlist-song-details') return { code: 0, tracks: { code: 0, data: { tracks: [fixtures.detail.detail.data.track_info] } } };
   if (state.stage === 'mutation') return envelope({ result: 0 });
-  if (state.stage === 'like-detail') return fixtures.detail;
+  if (state.stage === 'like-detail') return { code: 0,
+    tracks: { code: 0, data: { tracks: [fixtures.detail.detail.data.track_info] } },
+    favorite: { code: 0, data: { code: 0, dirinfo: { id: 99887766, dirid: 201, host_uin: 0 } } },
+  };
   throw new Error(`Unhandled private fixture stage: ${state.stage}`);
 }
 const personal = create(session, null, 2, privateResponse);
@@ -999,6 +1033,19 @@ assert.equal(created.items[0].playlist.playlistId, OWN_PLAYLIST_ID);
 assert.deepEqual(created.items[0].playlist.editableActions, ['update', 'delete', 'addTracks', 'removeTracks', 'reorderTracks']);
 assert.equal(created.hasMore, false);
 assert.equal(created.nextCursor, undefined);
+const placeholders = structuredClone(ownCreated);
+placeholders.data.disslist.unshift({ dirid: 205, tid: 0, song_cnt: 0 }, { dirid: 206, tid: '0', song_cnt: 0 });
+placeholders.data.totoal = 5;
+const withPlaceholders = create(session, null, 2, (request, state) => {
+  if (['library.createdPlaylists', 'owner-list'].includes(state.stage)) return placeholders;
+  if (state.stage === 'playlist.get') return ownPlaylist;
+  return privateResponse(request, state);
+});
+const options = withPlaceholders.call('library.createdPlaylists', { offset: 0, limit: 30 });
+assert.deepEqual(options.items.map(row => row.playlist.playlistId), [OWN_PLAYLIST_ID, '456']);
+assert.ok(options.items.every(row => row.playlist.editableActions?.includes('addTracks')));
+assert.ok(withPlaceholders.call('playlist.get', { playlistId: OWN_PLAYLIST_ID }).editableActions.includes('removeTracks'));
+assert.equal(withPlaceholders.call('playlist.addTracks', { playlistId: OWN_PLAYLIST_ID, trackIds: [trackId] }), true);
 // Server positions include up to nine system directories, independently of visible items.
 const rawDirectories = [...Array.from({ length: 9 }, (_, index) => ({ tid: 2000000000 + index, dirid: 201 + index, diss_name: 'System directory' })),
   ...Array.from({ length: 5 }, (_, index) => ({ tid: 1000000000 + index, dirid: 1 + index, diss_name: 'Custom ' + index }))];
@@ -1033,8 +1080,38 @@ assert.equal(cappedPages.requests.length, 3);
 const cappedNext = cappedPages.call('library.createdPlaylists', { offset: 30, limit: 30, cursor: cappedFirst.nextCursor });
 assert.equal(cappedNext.items.length, 5);
 assert.equal(cappedNext.hasMore, false);
+assert.ok([...cappedFirst.items, ...cappedNext.items].every(row => row.playlist.editableActions?.includes('addTracks')));
 assert.deepEqual([...cappedFirst.items, ...cappedNext.items].map(value => value.playlist.playlistId),
   Array.from({ length: 35 }, (_, index) => String(3000000000 + index)));
+const fullRows = cappedDirectories.slice(9).map(row => ({ uin: '123456', tid: row.tid, dirId: row.dirid, invalid: false }));
+for (const [rows, finished, allowed, extra] of [
+  [fullRows, true, true], [fullRows, false, false], [fullRows.slice(1), true, false],
+  [[{ ...fullRows[0], uin: '999999' }, ...fullRows.slice(1)], true, false],
+  [[{ ...fullRows[0], dirId: 35 }, ...fullRows.slice(1)], true, false],
+  [[{ ...fullRows[0], dirId: 35 }, ...fullRows.slice(1, -1), { ...fullRows.at(-1), dirId: 1 }], true, false],
+  [fullRows, true, false, { host_uin: '999999' }],
+  [fullRows, true, false, { retCode: 12 }],
+]) {
+  const client = create(session, null, 2, (request, state) => {
+    if (state.stage === 'owner-list') return { code: 0, data: { encrypt_uin: OWNER_ENCRYPTED_UIN,
+      totoal: cappedDirectories.length, disslist: cappedDirectories.slice(0, 30) } };
+    if (state.stage === 'owner-complete') {
+      const payload = requestPayload(request);
+      assert.equal(payload.directories.method, 'GetPlaylistByUin');
+      assert.deepEqual(payload.tracks.param.mids, [trackId]);
+      return { code: 0, directories: { code: 0, data: { v_playlist: rows, total: fullRows.length, bFinish: finished, ...extra } },
+        tracks: { code: 0, data: { tracks: [fixtures.detail.detail.data.track_info] } } };
+    }
+    return privateResponse(request, state);
+  });
+  const result = client.call('playlist.addTracks', { playlistId: '3000000034', trackIds: [trackId] });
+  assert.equal(client.requests.some(isMutationRequest), allowed);
+  if (allowed) {
+    assert.equal(result, true);
+    assert.equal(client.requests.length, 4);
+    assert.equal(requestPayload(client.requests.at(-1)).mutation.param.dirId, 35);
+  } else assert.equal(result.error, 'UNSUPPORTED');
+}
 const systemOnly = create(session, null, 2, (_, state) => state.stage === 'owner-profile' ? profile : ({ code: 0, data: { encrypt_uin: OWNER_ENCRYPTED_UIN, totoal: 9, disslist: rawDirectories.slice(0, 9) } }));
 assert.deepEqual(systemOnly.call('library.createdPlaylists', { offset: 0, limit: 3 }), { items: [], hasMore: false });
 for (const cursor of ['', '-1', '1.5', 'Infinity', '2147483648', '9007199254740992', 12]) {
@@ -1083,6 +1160,8 @@ assert.equal(personal.call('track.like', { trackId, liked: true }), true);
 let last = requestPayload(personal.requests.at(-1)).mutation;
 assert.equal(last.method, 'AddSonglist');
 assert.equal(last.param.dirId, 201);
+assert.equal(last.param.tid, 99887766);
+assert.equal(last.param.bFmtUtf8, true);
 assert.deepEqual(last.param.v_songInfo, [{ songType: 0, songId: 97773 }]);
 assert.equal(personal.call('track.like', { trackId, liked: false }), true);
 assert.equal(requestPayload(personal.requests.at(-1)).mutation.method, 'DelSonglist');
@@ -1106,6 +1185,8 @@ for (const [operation, method] of [['playlist.addTracks', 'AddSonglist'], ['play
   last = requestPayload(personal.requests.at(-1)).mutation;
   assert.equal(last.method, method);
   assert.equal(last.param.dirId, 7);
+  assert.equal(last.param.tid, Number(OWN_PLAYLIST_ID));
+  assert.equal(last.param.bFmtUtf8, true);
   assert.deepEqual(last.param.v_songInfo, [{ songType: 0, songId: 97773 }]);
 }
 assert.equal(personal.call('playlist.delete', { playlistId: OWN_PLAYLIST_ID }), true);
@@ -1114,6 +1195,63 @@ const otherOwner = create(session, null, 2, () => publicFixtures.playlist);
 assert.deepEqual(otherOwner.call('playlist.delete', { playlistId: OWN_PLAYLIST_ID }), { error: 'INVALID_RESPONSE' });
 assert.equal(otherOwner.requests.length, 1);
 assert.ok(manifest.capabilities.includes('playlist.reorderTracks'));
+
+const writeReceipt = { retCode: 0, msg: '', result: { dirId: 7, tid: Number(OWN_PLAYLIST_ID), dirName: 'My playlist',
+  dirDesc: 'Private', dirPicUrl: '', updateTime: 1234 } };
+function withReceipt(receipt, childCode = 0) {
+  return create(session, null, 2, (request, state) => {
+    if (state.stage === 'mutation' || state.stage === 'created') return { code: 0, [state.key]: { code: childCode, data: receipt } };
+    return privateResponse(request, state);
+  });
+}
+const playlistEdit = { playlistId: OWN_PLAYLIST_ID, title: 'Edited', trackIds: [trackId] };
+assert.deepEqual(withReceipt({ ...writeReceipt, feedbackURL: '', hit_type: 0 }).call('playlist.create', { title: 'My playlist', privacy: true }),
+  { playlistId: OWN_PLAYLIST_ID, title: 'My playlist', description: 'Private', artworkUrl: '', trackCount: 0 });
+for (const status of [{ retCode: 12 }, { code: 12 }]) {
+  const rejected = withReceipt({ ...writeReceipt, result: { ...writeReceipt.result, ...status } });
+  assert.ok(rejected.call('playlist.create', playlistEdit).error);
+  assert.ok(rejected.call('playlist.addTracks', playlistEdit).error);
+}
+for (const operation of ['playlist.addTracks', 'playlist.removeTracks', 'playlist.delete', 'playlist.update']) {
+  assert.equal(withReceipt(writeReceipt).call(operation, playlistEdit), true);
+  for (const receipt of [{ ...writeReceipt, retCode: 12 }, { ...writeReceipt, retCode: null },
+    { ...writeReceipt, result: { dirId: 7, tid: 456 } }, { ...writeReceipt, result: { dirId: 8, tid: Number(OWN_PLAYLIST_ID) } },
+    { retCode: 0, result: 1 }]) assert.ok(withReceipt(receipt).call(operation, playlistEdit).error);
+}
+const duplicateAdd = { retCode: 0, result: { dirId: 0, tid: 0, songlist: [{ songId: 97773, songType: 0, existed: 0 }] } };
+assert.equal(withReceipt(duplicateAdd).call('playlist.addTracks', playlistEdit), true);
+assert.ok(withReceipt(duplicateAdd, 80105).call('playlist.addTracks', playlistEdit).error);
+assert.ok(withReceipt(duplicateAdd).call('playlist.removeTracks', playlistEdit).error);
+for (const songlist of [[], [{ songId: 7, songType: 0 }], [{ songId: 97773, songType: 5 }], [{}]]) {
+  const result = withReceipt({ retCode: 0, result: { dirId: 0, tid: 0, songlist } }).call('playlist.addTracks', playlistEdit);
+  assert.equal(result.error, 'INVALID_RESPONSE');
+}
+for (const [type, key, id] of [['album','v_failedAlbumId','000MkMni19ClKG'], ['album','v_failedAlbumMid','000MkMni19ClKG'],
+  ['playlist','v_failedPlaylistId','8044204090']]) for (const saved of [true, false]) {
+  const request = { type, id, saved };
+  assert.equal(withReceipt({ result: 0, [key]: [], reason: '', order_album_cnt: 12 }).call('collection.save', request), true);
+  for (const bad of [{ result: 1, [key]: [] }, { result: 0, [key]: [id] }, { result: 0, [key]: {} }, { [key]: [] }]) {
+    assert.ok(withReceipt(bad).call('collection.save', request).error);
+  }
+}
+const bulkIds = Array.from({ length: 100 }, (_, index) => 'Song' + index);
+const bulkClient = create(session, null, 2, (request, state) => {
+  if (state.stage !== 'playlist-song-details') return privateResponse(request, state);
+  const tracks = requestPayload(request).tracks;
+  assert.equal(tracks.method, 'CgiGetTrackInfo');
+  assert.deepEqual(tracks.param.mids, bulkIds);
+  return { code: 0, tracks: { code: 0, data: { tracks: bulkIds.map((mid, index) => ({
+    mid, id: index + 1, type: [0,1,5,111,112,113,2][index % 7],
+  })).reverse() } } };
+});
+assert.equal(bulkClient.call('playlist.addTracks', { playlistId: OWN_PLAYLIST_ID, trackIds: bulkIds }), true);
+assert.equal(bulkClient.requests.length, 4);
+const batchPairs = requestPayload(bulkClient.requests.at(-1)).mutation.param.v_songInfo;
+assert.deepEqual(batchPairs.map(pair => pair.songId), bulkIds.map((_, index) => index + 1));
+assert.deepEqual(batchPairs.slice(0, 7).map(pair => pair.songType), [0,0,5,111,112,113,1]);
+const partialBatch = create(session, null, 2, privateResponse);
+assert.equal(partialBatch.call('playlist.removeTracks', { playlistId: OWN_PLAYLIST_ID, trackIds: [trackId, 'Missing'] }).error, 'NOT_FOUND');
+assert.ok(!partialBatch.requests.some(isMutationRequest));
 
 const reorderIds = ['AnotherFixture', trackId];
 function reorderClient(membership, acknowledgement) {
@@ -1138,6 +1276,20 @@ const orderPage = { ...ownPlaylist.playlist.data, total_song_num: 2,
   songlist: [{ id: 97773, type: 0, mid: trackId }, { id: 412, type: 1, mid: 'AnotherFixture' }] };
 const reorder = (client, ids = reorderIds) => client.call('playlist.reorderTracks', { playlistId: OWN_PLAYLIST_ID, trackIds: ids });
 assert.equal(reorder(reorderClient(orderPage, { retCode: 0 })), true);
+const pagedOrder = create(session, null, 2, (request, state) => {
+  if (state.stage === 'owner-list') return { code: 0, data: { ...ownCreated.data, disslist: ownCreated.data.disslist.slice(0, 1) } };
+  if (state.stage === 'owner-complete') {
+    const payload = requestPayload(request);
+    assert.equal(payload.order0.param.disstid, Number(OWN_PLAYLIST_ID));
+    const rows = ownCreated.data.disslist.slice(1).map(row => ({ uin: row.uin, dirId: row.dirid, tid: row.tid }));
+    return { code: 0, directories: { code: 0, data: { v_playlist: rows, total: rows.length, bFinish: true } },
+      order0: { code: 0, data: orderPage } };
+  }
+  if (state.stage === 'order-ack') return { code: 0, mutation: { code: 0, data: { retCode: 0 } } };
+  return privateResponse(request, state);
+});
+assert.equal(reorder(pagedOrder), true);
+assert.equal(pagedOrder.requests.length, 4);
 assert.deepEqual(reorder(reorderClient(orderPage, {})), { error: 'UNAVAILABLE' });
 for (const [page, ids] of [[{ ...orderPage, total_song_num: 3 }, reorderIds], [orderPage, [trackId, trackId]],
   [{ ...orderPage, dirinfo: { ...orderPage.dirinfo, host_uin: '456789' } }, reorderIds]]) {
@@ -1307,6 +1459,7 @@ for (const [label, change] of ownershipCases) {
   const denied = create(session, null, 2, (_, state) => {
     if (state.stage === 'owner-profile') return p;
     if (state.stage === 'owner-list') return list;
+    if (state.stage === 'owner-complete') return { code: 0, directories: { code: 0, data: { bFinish: false } } };
     throw new Error('Ownership rejection must occur before any mutation');
   });
   assert.ok(denied.call('playlist.delete', { playlistId: OWN_PLAYLIST_ID }).error === 'UNSUPPORTED', label);
@@ -1489,7 +1642,23 @@ const failedCorroboration = create(session, null, 2, (_, state) => state.searchT
   { code: 0, request: { code: 0, data: { body: { song: { list: [] } }, meta: { sum: 0 } } } } :
   { code: 0, request: { code: 2001 } });
 assert.deepEqual(failedCorroboration.call('catalog.search', { query: 'Fixture', type: 'track', offset: 0, limit: 3 }), { error: 'UNAVAILABLE' });
-assert.equal(failedCorroboration.requests.length, 2);
+assert.equal(failedCorroboration.requests.length, 3);
+for (const config of [{}, session]) {
+  const mobileSearch = create(config, null, 2, (request, state) => {
+    if (state.searchTransport === 'desktop') return { code: 0, request: { code: 1000 } };
+    assert.equal(request.headers.Cookie, undefined);
+    if (state.searchTransport === 'lite') return { code: 0, request: { code: 2001 } };
+    const call = requestPayload(request).request;
+    assert.equal(call.method, 'DoSearchForQQMusicMobile');
+    assert.equal(call.param.query, '晴天');
+    assert.equal(call.param.page_num, 1);
+    return fixtures.search;
+  });
+  const result = mobileSearch.call('catalog.search', { query: '晴天', type: 'track', offset: 0, limit: 1 });
+  assert.equal(result.items[0].track.trackId, trackId);
+  assert.equal(result.nextCursor, '1');
+  assert.equal(mobileSearch.requests.length, config.cookie ? 3 : 2);
+}
 const partialBudget = create(session, null, 2, (request, state) => {
   if (state.searchTransport === 'desktop') return { code: 0, request: { code: 1000 } };
   const params = requestPayload(request).request.param;
@@ -1608,6 +1777,22 @@ assert.deepEqual(JSON.parse(appLogin.storageSnapshot().appSession), issuedSessio
 assert.equal(appLogin.storageSnapshot().cookie, '');
 assert.match(appLogin.storageSnapshot().manualCookieTag, /^[a-f0-9]{40}$/);
 assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'mobile' });
+for (const liked of [true, false]) {
+  const mobile = create(manualConfig, null, 2, (request, state) => {
+    if (state.stage === 'like-detail') return privateResponse(request, state);
+    const { req_0: call, comm } = requestPayload(request);
+    if (call.method === 'GetSession') return cgiEnvelope({ session: { uid: '123456789', sid: 'fixture-android-sid' } });
+    assert.equal(request.headers.Cookie, undefined);
+    assert.equal(comm.qq, issuedSession.musicId);
+    assert.equal(comm.tmeLoginType, '2');
+    assert.equal(call.method, liked ? 'AddSonglist' : 'DelSonglist');
+    assert.deepEqual(call.param, { dirId: 201, tid: 99887766, bFmtUtf8: true, v_songInfo: [{ songId: 97773, songType: 0 }] });
+    return cgiEnvelope({ retCode: 0, result: { dirId: 201, tid: 99887766, songlist: [] } });
+  }, appLogin.storageSnapshot(), nativePlaybackDevice);
+  assert.equal(mobile.call('track.like', { trackId, liked }), true);
+  assert.equal(mobile.requests.length, 3);
+  assert.equal(mobile.requests.filter(isMutationRequest).length, 1);
+}
 assert.equal(appLogin.call('account.get', {}).accountId, 'enc:' + OWNER_ENCRYPTED_UIN);
 assert.equal(appLogin.requests.at(-1).headers.Cookie, appCookie);
 assert.equal(appLogin.call('library.likedTracks', { offset: 0, limit: 3 }).items.length, 3);

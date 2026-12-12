@@ -79,6 +79,9 @@ that supports the `history.recordPlaybackDuration` action independently.
 
 ## Discovery, library and account
 
+- **添加到歌单** lists **我喜欢** and your own playlists, including private ones.
+  Changes to **我喜欢** use the same favorite state as the player. Adding a track
+  that is already in a playlist keeps the existing entry.
 - Search offers hot queries, playlist categories, charts and podcast search. Stations
   open a playable queue. Podcasts open a show with paginated episodes.
 - The song information page includes tags, related songs and playlists. QQ Music links
@@ -103,8 +106,8 @@ Returned audio stays HTTPS, with the existing port, redirect and credential cont
 Absolute playback URLs keep their original approved host.
 
 When available, the lyric response includes word timing, translation and pronunciation.
-Supported audio formats include surround playback when QQ Music offers it for the track
-and account. The alternate-version action checks a different recording for full playback.
+Master and surround playback use each format’s media ID from the song catalog.
+The alternate-version action checks a different recording for full playback.
 
 ## Development
 
@@ -135,21 +138,18 @@ npm run verify:reference
 npm run test:public
 ```
 
-Ordinary playlist IDs are global QQ `tid` values; charts use read-only `chart:<id>`.
+Ordinary playlist IDs are global QQ `tid` values. Charts use read-only `chart:<id>`.
 Account-local directory IDs are read from an ownership-checked response. Liked
 tracks use the profile's favorites playlist ID for reading (including
-`metadataOnly: true` for favorites playlist identity) and directory 201 for
-the website's favorite action. Pagination keeps server cursors separate from
+`metadataOnly: true` for favorites playlist identity). Favorite writes resolve
+the current account’s directory 201 and its global playlist ID. QR logins use
+the Android write API. Web logins use the website API. Pagination keeps server cursors separate from
 visible rows when system directories are filtered. Authenticated search uses the
-website Desktop contract. Its anonymous Lite fallback shares the same four-request
-budget, including when QQ returns a success-shaped empty authentication gate.
+website Desktop contract. Public Lite and Mobile searches share the same four-request
+budget and omit account credentials.
 Search suggestions use QQ Music's public SmartBox results and fall back to anonymous
 track search. The new album feed uses the upstream album offset for each page.
 Tracks without an album cover use the first available artist image from QQ Music.
-
-The Android compatibility run also verified all four authenticated search types,
-home/discovery, content details and all five personal library collections. Live
-checks were read-only; account mutations remain covered by offline contract tests.
 
 ## Sources and license
 

@@ -7,6 +7,8 @@ import { randomBytes } from 'node:crypto';
 import { decodeHostResponse } from '../src/transport.js';
 const source = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
 const probes = [
+  ...['track', 'artist', 'album', 'playlist'].map(type =>
+    ['catalog.search', { type, query: type === 'track' ? '晴天' : '周杰伦', offset: 0, limit: 3 }]),
   ['catalog.track', { trackId: '0039MnYb0qxYhV' }],
   ['catalog.tracks', { trackIds: ['0039MnYb0qxYhV'] }],
   ['links.resolve', { url: 'https://y.qq.com/n/ryqq/singer/4558' }],
@@ -37,8 +39,10 @@ for (const [operation, params] of (process.argv.includes('--feeds') ? probes.fil
       redirect: 'manual', signal: AbortSignal.timeout(20000) });
     const bytes = new Uint8Array(await response.arrayBuffer());
     assert.ok(bytes.length <= 1024 * 1024, 'Public catalog response exceeded the host limit');
-    const host = { status: response.status, body: '', bodyBase64: Buffer.from(bytes).toString('base64') };
-    const decoded = decodeHostResponse(host);
+    const host = request.responseEncoding === 'base64'
+      ? { status: response.status, body: '', bodyBase64: Buffer.from(bytes).toString('base64') }
+      : { status: response.status, body: Buffer.from(bytes).toString('utf8') };
+    const decoded = request.responseEncoding === 'base64' ? decodeHostResponse(host) : host;
     let payload;
     try { payload = JSON.parse(decoded.body); } catch (_) { payload = null; }
     const nodes = Object.entries(payload || {}).filter(([key, node]) => key !== 'code' && node && typeof node === 'object' && !Array.isArray(node));
@@ -52,6 +56,7 @@ for (const [operation, params] of (process.argv.includes('--feeds') ? probes.fil
     value = JSON.parse(vm.runInContext('JSON.stringify(sourcePlugin.onResponse(op, response, state, context))', isolated, { timeout: 1000 }));
   }
   assert.ok(value && !value.error && value.result !== undefined, 'Public QQ catalog callback rejected its response');
+  if (operation === 'catalog.search') assert.ok(value.result.items.length && value.result.items.every(row => row.type === params.type));
   if (operation === 'catalog.tracks') assert.deepEqual(value.result.map(track => track.trackId), params.trackIds);
   if (operation === 'links.resolve') assert.equal(value.result?.contentRef?.contentId, '0025NhlN2yWrP4');
   if (params.action === 'topLists') assert.ok(value.result.list?.some(chart => chart.id.startsWith('chart:')));

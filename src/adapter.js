@@ -259,22 +259,54 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
   function ownerListMatches(data, owner) {
     return object(owner) && data.encrypt_uin === owner.encryptedUin && ownerFieldsMatch(data, owner) && Array.isArray(data.disslist);
   }
-  function directoryProof(data, owner) {
-    if (!ownerListMatches(data, owner) || statusCode(data.totoal) !== data.disslist.length) return null;
-    const byId = Object.create(null), allIds = Object.create(null), byDirectory = Object.create(null);
-    for (const row of data.disslist) {
+  function directoryProof(data, owner, pageOffset) {
+    if (!ownerListMatches(data, owner)) return null;
+    const total = statusCode(data.totoal ?? data.total);
+    if (total === null || (pageOffset === undefined ? total !== data.disslist.length : total < pageOffset + data.disslist.length)) return null;
+    return directoryIndex(data.disslist, owner);
+  }
+  function directoryIndex(rows, owner) {
+    const byId = Object.create(null), allIds = new Set(), directories = new Set();
+    for (const row of rows) {
       if (!object(row) || !ownerFieldsMatch(row, owner)) return null;
-      const directory = positiveId(row.dirid), id = positiveId(row.tid);
-      if (!directory || !id || allIds[id] || byDirectory[directory]) return null;
-      allIds[id] = true;
-      byDirectory[directory] = id;
-      if (editableDirectory(directory)) byId[id] = { dirId: Number(directory), row: row };
+      const directory = positiveId(row.dirid ?? row.dirId), id = positiveId(row.tid);
+      if (!directory || directories.has(directory) || row.dirId != null && positiveId(row.dirId) !== directory) return null;
+      directories.add(directory);
+      if ((directory === '205' || directory === '206') && (row.tid == null || row.tid === '' || statusCode(row.tid) === 0)) continue;
+      if (!id || allIds.has(id)) return null;
+      allIds.add(id);
+      if (editableDirectory(directory)) byId[id] = { dirId: Number(directory) };
     }
     return byId;
   }
   function ownerList(state, context) {
     return cgi('/rsc/fcgi-bin/fcg_user_created_diss', { hostuin: state.owner.uin, sin: 0, size: 1000 },
       Object.assign({}, state, { stage: 'owner-list' }), context);
+  }
+  function playlistReads(operation, playlistId, params) {
+    if (operation === 'playlist.addTracks' || operation === 'playlist.removeTracks') {
+      return { tracks: moduleCall('music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo', trackInfoParams(params.trackIds)) };
+    }
+    if (operation === 'playlist.update') return { playlist: playlistDetail(playlistId, 0, 1) };
+    const pages = {};
+    if (operation === 'playlist.reorderTracks') {
+      for (let offset = 0; offset < params.trackIds.length; offset += 100) {
+        pages['order' + offset] = moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+          disstid: Number(playlistId), dirid: 0, song_begin: offset, song_num: Math.min(100, params.trackIds.length - offset),
+          tag: 1, orderlist: 1
+        });
+      }
+    }
+    return pages;
+  }
+  function completeOwnerProof(data, owner, partial) {
+    const rows = data.v_playlist;
+    if (!ownerFieldsMatch(data, owner) || data.retCode !== undefined && statusCode(data.retCode) !== 0 ||
+        data.code !== undefined && statusCode(data.code) !== 0 ||
+        data.bFinish !== true || !Array.isArray(rows) || statusCode(data.total) !== rows.length ||
+        !rows.every(row => object(row) && ownerUin(row.uin) === owner.uin && !row.invalid)) return null;
+    const index = directoryIndex(rows, owner);
+    return index && Object.keys(partial).every(id => index[id]?.dirId === partial[id].dirId) ? index : null;
   }
   function beginOwnerProof(state, context) {
     return profile(Object.assign({}, state, { stage: 'owner-profile', sessionTag: sessionTag(context) }), context);
@@ -285,6 +317,72 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     if (data.result === undefined) return schema === 'code-only' ? null : failure('INVALID_RESPONSE');
     const code = statusCode(data.result);
     return code === null ? failure('INVALID_RESPONSE') : code === 0 ? null : failure('UNAVAILABLE');
+  }
+  function writeError(data, context) {
+    for (const code of [data.retCode, data.code, data.result?.retCode, data.result?.code]) {
+      if (code === undefined) continue;
+      const error = statusError(statusCode(code), context);
+      if (error) return error;
+    }
+    return null;
+  }
+  function collectionReceipt(data, state) {
+    const failures = state.type === 'album' ? ['v_failedAlbumId', 'v_failedAlbumMid'] :
+      state.type === 'playlist' ? ['v_failedPlaylistId'] : [];
+    if (!failures.some(key => Object.hasOwn(data, key))) return confirmedMutation(data, state.mutationSchema);
+    for (const key of failures) {
+      if (!Object.hasOwn(data, key)) continue;
+      if (!Array.isArray(data[key])) return failure('INVALID_RESPONSE');
+      if (data[key].length) return failure('UNAVAILABLE');
+    }
+    return confirmedMutation({ result: data.result }, 'zero-result');
+  }
+  function playlistReceipt(data, state) {
+    if (data.retCode === undefined) return confirmedMutation(data, state.mutationSchema);
+    const result = data.result;
+    if (result === undefined) return state.mutationSchema === 'zero-result' ? failure('INVALID_RESPONSE') : null;
+    if (!object(result)) return confirmedMutation({ result }, state.mutationSchema);
+    const noChange = statusCode(result.dirId) === 0 && statusCode(result.tid) === 0;
+    if (state.addedSongs && result.songlist !== undefined && !Array.isArray(result.songlist)) return failure('INVALID_RESPONSE');
+    if (state.addedSongs && (noChange || result.songlist?.length)) {
+      if (!Array.isArray(result.songlist) || result.songlist.length !== state.addedSongs.length) return failure('INVALID_RESPONSE');
+      const remaining = new Map(state.addedSongs.map(song => [song.songId, song.songType]));
+      for (const row of result.songlist) {
+        const id = statusCode(row?.songId);
+        if (!remaining.has(id) || remaining.get(id) !== statusCode(row?.songType)) return failure('INVALID_RESPONSE');
+        remaining.delete(id);
+      }
+      if (noChange) return null;
+    }
+    if (positiveId(result.dirId) !== String(state.dirId) || positiveId(result.tid) !== state.playlistId) return failure('INVALID_RESPONSE');
+    return null;
+  }
+  function songPair(song) {
+    const id = positiveId(song?.id), type = statusCode(song?.type);
+    if (!id || !mid(song.mid) || type === null || type < 0) return null;
+    return { songId: Number(id), songType: type === 0 || type === 1 ? 0 : [5, 111, 112, 113].includes(type) ? type : 1 };
+  }
+  function trackInfoParams(ids) {
+    return { ctx: 0, client: 1, mids: ids, types: ids.map(() => 0), modify_stamp: ids.map(() => 0) };
+  }
+  function writeSongs(state, context, rows, add) {
+    if (!Array.isArray(rows)) return failure('INVALID_RESPONSE');
+    const pairs = new Map(), requested = new Set(state.trackIds);
+    for (const row of rows) {
+      const pair = songPair(row);
+      if (!pair || pairs.has(row.mid) || !requested.has(row.mid)) return failure('INVALID_RESPONSE');
+      pairs.set(row.mid, pair);
+    }
+    if (pairs.size !== requested.size) return failure('NOT_FOUND');
+    const songs = state.trackIds.map(id => pairs.get(id));
+    const module = 'music.musicasset.PlaylistDetailWrite', method = add ? 'AddSonglist' : 'DelSonglist';
+    const params = { dirId: state.dirId, tid: Number(state.playlistId), bFmtUtf8: true, v_songInfo: songs };
+    const receipt = { stage: 'mutation', allowEmpty: true, mutationSchema: 'code-only', guid: state.guid, sessionTag: state.sessionTag,
+      dirId: state.dirId, playlistId: state.playlistId, verifyTrackId: state.dirId === 201 ? state.trackIds[0] : undefined,
+      addedSongs: add ? songs : undefined, expectedLiked: add };
+    const credential = state.dirId === 201 && appCredential(context);
+    if (credential) return requestAndroid(module, method, params, receipt, context, credential);
+    return request('mutation', module, method, params, receipt, context, false);
   }
   // The host accepts at most 256 KiB for the whole lyrics response, including JSON escaping.
   function lyricFrame(text, translation, words, romanization, state) {
@@ -341,11 +439,12 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     exhigh: { prefix: 'M800', extension: '.mp3', mimeType: 'audio/mpeg', sizeKey: 'size_320mp3' },
     lossless: { prefix: 'F000', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_flac' },
     hires: { prefix: 'RS01', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_hires' },
-    sky: { prefix: 'Q001', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 2, requiresSize: true },
-    jymaster: { prefix: 'AI00', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 0, requiresSize: true },
+    jyeffect: { prefix: 'Q000', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 1, variant: 4, requiresSize: true },
+    sky: { prefix: 'Q001', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 2, variant: 4, requiresSize: true },
+    jymaster: { prefix: 'AI00', extension: '.flac', mimeType: 'audio/flac', sizeKey: 'size_new', sizeIndex: 0, variant: 3, requiresSize: true },
     dolby: { prefix: 'D004', extension: '.mp4', mimeType: 'audio/mp4', sizeKey: 'size_dolby', requiresSize: true }
   };
-  const SKY_71 = { prefix: 'Q003', extension: '.ogg', mimeType: 'audio/ogg', sizeKey: 'size_new', sizeIndex: 6, requiresSize: true };
+  const SKY_71 = { prefix: 'Q003', extension: '.ogg', mimeType: 'audio/ogg', sizeKey: 'size_new', sizeIndex: 6, variant: 24, requiresSize: true };
   function playbackFormat(quality, file) {
     const format = AUDIO_FORMATS[quality];
     return quality === 'sky' && !(audioSize(file, format) > 0) && audioSize(file, SKY_71) > 0 ? SKY_71 : format;
@@ -363,7 +462,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
   }
   function playbackCatalog(trackId, stage, context, state) {
     if (!mid(trackId)) return failure('NOT_FOUND');
-    const param = { ctx: 0, client: 1, types: [0], modify_stamp: [0], mids: [trackId] };
+    const param = trackInfoParams([trackId]);
     const next = Object.assign({}, state, { stage, trackId, playbackCatalog: true });
     const credential = appCredential(context);
     if (credential) {
@@ -390,12 +489,16 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     const next = Object.assign({}, state, { stage: 'playback', file, playbackCatalog: false });
     const format = playbackFormat(state.quality, file);
     if (format.requiresSize && !(audioSize(file, format) > 0)) return failure('UNAVAILABLE');
-    const mediaMid = mid(file.media_mid) ? file.media_mid : song.mid + song.mid;
+    const variant = format.variant != null && Array.isArray(song.vs) ? song.vs[format.variant] : null;
+    const mediaMid = mid(variant) ? variant : mid(file.media_mid) ? file.media_mid : song.mid + song.mid;
+    if (mid(variant)) next.file = { ...file, media_mid: variant };
     if (state.appPlayback) {
       const credential = appCredential(context);
       if (!credential) return authError(context);
-      if (audioSize(file, format) === 0) return failure('UNAVAILABLE');
-      next.requestedFilename = format.prefix + mediaMid + format.extension;
+      const aac = state.quality === 'standard' && audioSize(file, format) === 0 &&
+        STANDARD_AAC.find(candidate => audioSize(file, candidate) > 0);
+      if (!aac && audioSize(file, format) === 0) return failure('UNAVAILABLE');
+      next.requestedFilename = aac ? aac.prefix + mediaMid + '.m4a' : format.prefix + mediaMid + format.extension;
       return requestAndroid('music.vkey.GetVkey', 'UrlGetVkey', {
         uin: credential.musicId, filename: [next.requestedFilename], guid: state.guid,
         songmid: [song.mid], songtype: [Number(song.type) || 0], ctx: 0
@@ -495,7 +598,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     if (trialFilename(filename) || trialFilename(actualFilename) || isTrial) return failure('UNAVAILABLE');
     if (!/^[A-Za-z0-9_.-]+$/.test(actualFilename) || filename !== actualFilename) return failure('INVALID_RESPONSE');
     const quality = Object.keys(AUDIO_FORMATS).find(function (level) { return matchesFormat(filename, playbackFormat(level, state.file)); });
-    const aac = filename.toLowerCase().endsWith('.m4a') && STANDARD_AAC.some(function (format) { return filename.slice(0, 4).toUpperCase() === format.prefix; });
+    const aac = filename.toLowerCase().endsWith('.m4a') && STANDARD_AAC.find(format => filename.slice(0, 4).toUpperCase() === format.prefix);
     if (!quality && !aac) return failure('INVALID_RESPONSE');
     if ((quality || 'standard') !== state.quality) return failure('UNAVAILABLE');
     if (state.requestedFilename && filename !== state.requestedFilename) return failure('INVALID_RESPONSE');
@@ -519,7 +622,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     }
     const seconds = statusCode(data.expiration);
     const mediaMid = String(state.file.media_mid || '');
-    const format = playbackFormat(quality, state.file);
+    const format = aac && state.requestedFilename ? aac : playbackFormat(quality, state.file);
     const sourceSize = format && mid(mediaMid) && filename.slice(4, filename.lastIndexOf('.')) === mediaMid ? audioSize(state.file, format) : 0;
     const resource = {
       uri: uri, quality: state.quality, mimeType: aac ? 'audio/mp4' : format.mimeType,
@@ -822,8 +925,12 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     result.trackIds = rows.map(row => row.mid);
     result.tracks = distinctTracks(rows.slice(0, limit), row => track(row, context), limit);
   }
-  function playlistRequest(params, stage, context, extra) {
-    const state = Object.assign({}, page(params), extra, { stage: stage, playlistId: String(params.playlistId || '') });
+  function playlistDetail(playlistId, offset, limit) {
+    return moduleCall('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(playlistId),
+      userinfo: 1, tag: 1, orderlist: 1, song_begin: offset, song_num: limit, onlysonglist: 0, enc_host_uin: '' });
+  }
+  function playlistRequest(params, stage, context) {
+    const state = Object.assign({}, page(params), { stage: stage, playlistId: String(params.playlistId || '') });
     if (stage === 'playlist.get') {
       state.offset = 0;
       state.metadataLimit = snapshotLimit(params, 1);
@@ -832,12 +939,14 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     const chartMatch = /^chart:(\d{1,6})$/.exec(state.playlistId);
     if (chartMatch) return request('chart', 'musicToplist.ToplistInfoServer', 'GetDetail', { topid: Number(chartMatch[1]), offset: state.offset, num: state.metadataLimit ? snapshotPageSize : state.limit }, Object.assign(state, { chart: true }), context, false);
     if (!/^\d{1,16}$/.test(state.playlistId) || !Number.isSafeInteger(Number(state.playlistId))) return failure('NOT_FOUND');
-    return request('playlist', 'music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', { disstid: Number(state.playlistId), userinfo: 1, tag: 1, orderlist: 1, song_begin: state.offset, song_num: state.metadataLimit ? snapshotPageSize : stage === 'playlist.get' || stage === 'playlist-own' ? 1 : state.limit, onlysonglist: 0, enc_host_uin: '' }, state, context, false);
+    const detail = playlistDetail(state.playlistId, state.offset, state.metadataLimit ? snapshotPageSize : stage === 'playlist.get' ? 1 : state.limit);
+    return request('playlist', detail.module, detail.method, detail.param, state, context, false);
   }
   function collection(params, context, save) {
     const denied = requireAuth(context); if (denied) return denied;
+    if (save && typeof params.saved !== 'boolean') return failure('UNSUPPORTED');
     const id = String(params.id || ''); const type = params.type;
-    const state = { stage: save ? 'mutation' : 'saved', id: id, type: type, allowEmpty: save, mutationSchema: type === 'album' ? 'zero-result' : 'code-only', sessionTag: save ? sessionTag(context) : undefined };
+    const state = { stage: save ? 'mutation' : 'saved', id: id, type: type, allowEmpty: save, mutationSchema: type === 'album' ? 'zero-result' : 'code-only', sessionTag: sessionTag(context) };
     const login = account(context);
     if (type === 'playlist') {
       if (!/^\d{1,16}$/.test(id) || !Number.isSafeInteger(Number(id))) return failure('UNSUPPORTED');
@@ -1048,29 +1157,41 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       if ((params.privacy !== undefined && typeof params.privacy !== 'boolean') || (params.type !== undefined && params.type !== 'NORMAL')) return failure('UNSUPPORTED');
       return request('mutation', 'music.musicasset.PlaylistBaseWrite', 'AddPlaylist', { dirName: title, dirDesc: desc, dirPicUrl: '', taglist: '', dirShow: params.privacy ? 2 : 1 }, { stage: 'created', title: title, description: desc, sessionTag: sessionTag(context) }, context, false);
     }
-    if (operation === 'track.like') return detail(params.trackId, 'like-detail', context, { liked: params.liked === true, sessionTag: sessionTag(context) });
+    if (operation === 'track.like') {
+      if (!mid(params.trackId)) return failure('NOT_FOUND');
+      if (typeof params.liked !== 'boolean') return failure('UNSUPPORTED');
+      return batch({
+        tracks: moduleCall('music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo', trackInfoParams([params.trackId])),
+        favorite: moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss',
+          { disstid: 0, dirid: 201, tag: true, song_begin: 0, song_num: 1, userinfo: true, orderlist: true }),
+      }, { stage: 'like-detail', trackIds: [params.trackId], liked: params.liked, sessionTag: sessionTag(context) }, context, false);
+    }
     if (!/^\d{1,16}$/.test(String(params.playlistId || ''))) return failure('UNSUPPORTED');
     if (operation === 'playlist.update' && ((params.title !== undefined && (!String(params.title).trim() || String(params.title).trim().length > 20)) || String(params.description || '').length > 2000)) return failure('UNSUPPORTED');
     if (/Tracks$/.test(operation) && (!Array.isArray(params.trackIds) || params.trackIds.length < 1 ||
-        params.trackIds.length > (operation === 'playlist.reorderTracks' ? 1000 : 30) || !params.trackIds.every(mid))) return failure('UNSUPPORTED');
+        params.trackIds.length > (operation === 'playlist.reorderTracks' ? 1000 : 100) || !params.trackIds.every(mid))) return failure('UNSUPPORTED');
+    if (operation === 'playlist.addTracks' || operation === 'playlist.removeTracks') params = { ...params, trackIds: [...new Set(params.trackIds)] };
     if (!positiveId(String(params.playlistId))) return failure('UNSUPPORTED');
     return beginOwnerProof({ ownerPurpose: 'mutation', mutation: operation, params: params, playlistId: String(params.playlistId) }, context);
   }
   function searchRequest(state, context) {
     const desktop = state.searchTransport === 'desktop';
+    const mobile = state.searchTransport === 'mobile';
     const params = {
       query: state.query, search_type: state.searchType, page_num: Math.floor(state.searchOffset / state.fetchSize) + 1,
       num_per_page: state.fetchSize, searchid: state.searchId,
     };
     if (desktop) params.remoteplace = 'yqq.yqq.yqq';
     else Object.assign(params, { highlight: 0, nqc_flag: 0, page_id: 1, grp: 1 });
-    return request('request', 'music.search.SearchCgiService', desktop ? 'DoSearchForQQMusicDesktop' : 'DoSearchForQQMusicLite', params, state, context, !desktop);
+    if (mobile) Object.assign(params, { selectors: {}, vec_selectors: [] });
+    const method = desktop ? 'DoSearchForQQMusicDesktop' : mobile ? 'DoSearchForQQMusicMobile' : 'DoSearchForQQMusicLite';
+    return request('request', 'music.search.SearchCgiService', method, params, state, context, !desktop);
   }
   function searchFallback(state, context) {
     const hops = state.searchHops || 1;
-    return state.searchTransport === 'desktop' && hops < 4 ? searchRequest(Object.assign({}, state, {
-      searchTransport: 'lite', searchHops: hops + 1,
-    }), context) : null;
+    const next = state.searchTransport === 'desktop' ? 'lite' : state.searchTransport === 'lite' ? 'mobile' : null;
+    if (!next || hops >= 4 || state.searchItems?.length) return null;
+    return searchRequest({ ...state, searchTransport: next, searchHops: hops + 1 }, context);
   }
   function searchId(type) {
     // Public request correlation follows the website formula; this is not key/IV entropy.
@@ -1134,8 +1255,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       const ids = params.trackIds;
       if (!Array.isArray(ids) || ids.length > 100 || !ids.every(mid)) return failure('INVALID_RESPONSE');
       if (!ids.length) return { result: [] };
-      return request('tracks', 'music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo',
-        { ctx: 0, client: 1, mids: ids, types: ids.map(() => 0), modify_stamp: ids.map(() => 0) },
+      return request('tracks', 'music.trackInfo.UniformRuleCtrl', 'CgiGetTrackInfo', trackInfoParams(ids),
         { stage: 'batch-tracks', ids }, context, false);
     },
     'feed.home': function (params, context) { return feed(params, context, 'home'); }, 'feed.discover': function (params, context) { return feed(params, context, 'discover'); },
@@ -1358,7 +1478,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       if (state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (state.stage === 'suggestions') return fallbackSuggestions(state, context);
       if (state.stage === 'album.tracks' && state.albumMetadata) return finish(state.albumMetadata, state);
-      if (state.stage === 'search' && ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'INVALID_RESPONSE'].indexOf(data.error) >= 0) {
+      if (['search', 'suggestions-fallback'].includes(state.stage) && ['AUTH_REQUIRED', 'AUTH_EXPIRED', 'UNAVAILABLE', 'INVALID_RESPONSE'].includes(data.error)) {
         const fallback = searchFallback(state, context); if (fallback) return fallback;
       }
       return state.ownerPurpose === 'read' ? finish(state.readonlyPlaylist, state) : data;
@@ -1527,7 +1647,10 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       const total = statusCode((data.meta || {}).sum);
       // The website requires login but can return a success-shaped empty body
       // instead of an auth code. Corroborate it through one anonymous Lite route.
-      if (desktop && rows.length === 0 && total === 0) return searchFallback(state, context) || failure('UNAVAILABLE');
+      if (rows.length === 0 && total === 0 && state.searchOffset === 0) {
+        const fallback = searchFallback(state, context);
+        if (fallback) return fallback;
+      }
       const convert = { track: function (value) { return track(value, context); }, artist: artist, album: album, playlist: playlist }[state.type];
       const items = state.searchItems || [];
       const start = Math.floor(state.searchOffset / state.fetchSize) * state.fetchSize;
@@ -1646,7 +1769,20 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       const result = state.type === 'track' ? row?.mid : row?.albumMid;
       return String(id) === state.id && mid(result) ? linkResult(state.type, result) : { result: null };
     }
-    if (state.stage === 'lyrics-detail' || state.stage === 'playback-detail' || state.stage === 'playback-qualities' || state.stage === 'like-detail') {
+    if (state.stage === 'like-detail') {
+      const favorite = node(data, 'favorite', context), tracks = node(data, 'tracks', context);
+      if (favorite.error || tracks.error) return favorite.error ? favorite : tracks;
+      const info = favorite.dirinfo, playlistId = positiveId(info?.id);
+      if (statusCode(favorite.code) !== 0 || !playlistId || statusCode(info.dirid) !== 201 ||
+          info.owndir !== undefined && statusCode(info.owndir) !== 1 ||
+          info.encrypt_uin && context.account?.userId && context.account.userId !== 'enc:' + info.encrypt_uin ||
+          [favorite.login_uin, info.host_uin].some(value => value != null && value !== '' && statusCode(value) !== 0 &&
+            ownerUin(value) !== account(context).uin)) {
+        return failure('INVALID_RESPONSE');
+      }
+      return writeSongs({ ...state, playlistId, dirId: 201 }, context, tracks.tracks, state.liked);
+    }
+    if (state.stage === 'lyrics-detail' || state.stage === 'playback-detail' || state.stage === 'playback-qualities') {
       const song = state.playbackCatalog ? (Array.isArray(data.tracks) && data.tracks.find(function (track) { return object(track) && track.mid === state.trackId; })) : data.track_info;
       if (!song && state.playbackCatalog && !state.appPlayback) return playbackCatalogFallback(state, context);
       if (!song || song.mid !== state.trackId) return failure('NOT_FOUND');
@@ -1657,8 +1793,6 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
           words: moduleCall('music.musichallSong.PlayLyricInfo', 'GetPlayLyricInfo', { ...param, qrc: 1 })
         }, { stage: 'lyrics', trackId: song.mid, songId: song.id, guid: state.guid }, context, false);
       }
-      if (state.stage === 'like-detail' && !(Number(song.id) > 0)) return failure('NOT_FOUND');
-      if (state.stage === 'like-detail') return request('mutation', 'music.musicasset.PlaylistDetailWrite', state.liked ? 'AddSonglist' : 'DelSonglist', { dirId: 201, v_songInfo: [{ songType: Number(song.type) || 0, songId: song.id }] }, { stage: 'mutation', mutationSchema: 'code-only', allowEmpty: true, guid: state.guid, sessionTag: state.sessionTag, verifyTrackId: state.trackId, expectedLiked: state.liked }, context, false);
       if (state.stage === 'playback-qualities') return finish(playbackQualities(object(song.file) ? song.file : {}, state.playbackCatalog), state);
       return playbackRequest(song, state, context);
     }
@@ -1796,20 +1930,20 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     }
     if (state.stage === 'library.createdPlaylists') {
       if (!ownerListMatches(data, state.owner)) return failure('UNSUPPORTED');
-      const proven = state.offset === 0 && state.createdOffset === undefined ? directoryProof(data, state.owner) : null;
       const items = state.createdItems || [];
       const start = state.createdOffset === undefined ? state.offset : state.createdOffset;
+      const proven = directoryProof(data, state.owner, start);
       let consumed = 0;
       // System directories do not consume visible slots, but do advance the server cursor.
       while (consumed < data.disslist.length && items.length < state.limit) {
         const value = data.disslist[consumed++];
-        if (!editableDirectory(value.dirid)) continue;
+        if (!editableDirectory(value?.dirid ?? value?.dirId) || !positiveId(value.tid)) continue;
         const parsed = playlist(value, Boolean(proven && proven[String(value.tid)]));
         if (parsed) items.push(item('playlist', parsed));
       }
       const next = start + consumed;
       if (!Number.isSafeInteger(next) || next > 2147483647) return failure('INVALID_RESPONSE');
-      const total = Number(data.totoal);
+      const total = Number(data.totoal ?? data.total);
       const hasMore = consumed < data.disslist.length || (Number.isSafeInteger(total) && total > next);
       const hops = state.createdHops || 1;
       if (items.length < state.limit && hasMore && consumed === data.disslist.length && consumed > 0 && hops < 3) {
@@ -1843,11 +1977,19 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       if ([true, false, 0, 1, '0', '1'].indexOf(flag) < 0) return failure('INVALID_RESPONSE');
       return finish(flag === true || flag === 1 || flag === '1', state);
     }
+    if (['created', 'mutation', 'order-ack'].includes(state.stage)) {
+      const error = writeError(data, context);
+      if (error) return error;
+    }
     if (state.stage === 'created') {
       const result = data.result;
-      if (Object.keys(data).length !== 1 || !object(result) || Object.keys(result).some(function (key) { return key !== 'tid' && key !== 'dirId'; })) return failure('INVALID_RESPONSE');
+      if (!object(result)) return failure('INVALID_RESPONSE');
+      if (data.retCode === undefined && (Object.keys(data).length !== 1 ||
+          Object.keys(result).some(key => key !== 'tid' && key !== 'dirId'))) return failure('INVALID_RESPONSE');
       const id = positiveId(result.tid);
-      return id && editableDirectory(result.dirId) ? finish({ playlistId: id, title: state.title, artworkUrl: '', description: state.description, trackCount: 0 }, state) : failure('INVALID_RESPONSE');
+      return id && editableDirectory(result.dirId) ? finish({ playlistId: id, title: text(result.dirName).trim() || state.title,
+        artworkUrl: image(result.dirPicUrl), description: typeof result.dirDesc === 'string' ? text(result.dirDesc) : state.description,
+        trackCount: 0 }, state) : failure('INVALID_RESPONSE');
     }
     if (state.stage === 'owner-profile') {
       const owner = profileOwner(data, context, state);
@@ -1858,32 +2000,32 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       }, Object.assign(next, { stage: 'library.createdPlaylists' }), context);
       return ownerList(next, context);
     }
-    if (state.stage === 'owner-list') {
-      const proven = directoryProof(data, state.owner);
+    if (state.stage === 'owner-list' || state.stage === 'owner-complete') {
+      const full = state.stage === 'owner-complete';
+      const params = state.params, op = state.mutation;
+      const partial = !full && data.disslist?.length && statusCode(data.totoal ?? data.total) > data.disslist.length &&
+        directoryProof(data, state.owner, 0);
+      if (partial) {
+        return batch({
+          directories: moduleCall('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin: state.owner.uin, bWithoutStatus: false }),
+          ...playlistReads(op, state.playlistId, params),
+        }, { ...state, stage: 'owner-complete', partial }, context, false);
+      }
+      const directories = full ? node(data, 'directories', context) : data;
+      if (directories.error && state.ownerPurpose !== 'read') return directories;
+      const proven = full ? completeOwnerProof(directories, state.owner, state.partial) : directoryProof(directories, state.owner);
       const proof = proven && proven[state.playlistId];
       if (!proof) return state.ownerPurpose === 'read' ? finish(state.readonlyPlaylist, state) : failure('UNSUPPORTED');
       if (state.ownerPurpose === 'read') {
         if (!ownerFieldsMatch(state.metadata, state.owner) || positiveId(state.metadata.dirid) !== String(proof.dirId)) return finish(state.readonlyPlaylist, state);
         return finish(Object.assign({}, state.readonlyPlaylist, { editableActions: EDIT_ACTIONS.slice() }), state);
       }
-      const params = state.params; const op = state.mutation;
       const next = { guid: state.guid, sessionTag: state.sessionTag, owner: state.owner, dirId: proof.dirId, playlistId: state.playlistId, params: params, mutation: op };
-      if (op === 'playlist.reorderTracks') {
-        const pages = {};
-        for (let offset = 0; offset < params.trackIds.length; offset += 100) {
-          pages['order' + offset] = moduleCall('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
-            disstid: Number(state.playlistId), dirid: 0, song_begin: offset, song_num: Math.min(100, params.trackIds.length - offset),
-            tag: 1, orderlist: 1
-          });
-        }
-        return batch(pages, Object.assign(next, { stage: 'order-membership' }), context, false);
-      }
       if (op === 'playlist.delete') return request('mutation', 'music.musicasset.PlaylistBaseWrite', 'DelPlaylist', { dirId: proof.dirId },
         Object.assign(next, { stage: 'mutation', allowEmpty: true, mutationSchema: 'zero-result' }), context, false);
-      if (op === 'playlist.update') return playlistRequest({ playlistId: state.playlistId, limit: 1 }, 'owned-update-detail', context, next);
-      const nodes = {};
-      params.trackIds.forEach(function (id, index) { nodes['song' + index] = moduleCall('music.pf_song_detail_svr', 'get_song_detail_yqq', { song_mid: id }); });
-      return batch(nodes, Object.assign(next, { stage: 'playlist-song-details', trackIds: params.trackIds }), context, false);
+      next.stage = op === 'playlist.reorderTracks' ? 'order-membership' : op === 'playlist.update' ? 'owned-update-detail' : 'playlist-song-details';
+      if (!full) return batch(playlistReads(op, state.playlistId, params), next, context, false);
+      state = next;
     }
     if (state.stage === 'order-membership') {
       const ids = state.params.trackIds, members = new Map();
@@ -1895,9 +2037,9 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
             !ownerFieldsMatch(info, state.owner) || Number(page.total_song_num) !== ids.length ||
             !Array.isArray(page.songlist) || page.songlist.length !== Math.min(100, ids.length - offset)) return failure('UNAVAILABLE');
         for (const song of page.songlist) {
-          if (!mid(song?.mid) || !positiveId(song.id) || !Number.isInteger(song.type) || members.has(song.mid)) return failure('INVALID_RESPONSE');
-          const type = song.type;
-          members.set(song.mid, { songId: Number(song.id), songType: type === 0 || type === 1 ? 0 : [5, 111, 112, 113].includes(type) ? type : 1 });
+          const pair = songPair(song);
+          if (!pair || members.has(song.mid)) return failure('INVALID_RESPONSE');
+          members.set(song.mid, pair);
         }
       }
       const pairs = [];
@@ -1913,8 +2055,10 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       return statusCode(data.retCode) === 0 ? { result: true } : failure('UNAVAILABLE');
     }
     if (state.stage === 'owned-update-detail') {
-      const info = data.dirinfo;
-      if (data.code !== undefined && statusCode(data.code) !== 0 || !object(info) || positiveId(info.id) !== state.playlistId ||
+      const detail = node(data, 'playlist', context);
+      if (detail.error) return detail;
+      const info = detail.dirinfo;
+      if (detail.code !== undefined && statusCode(detail.code) !== 0 || !object(info) || positiveId(info.id) !== state.playlistId ||
           positiveId(info.dirid) !== String(state.dirId) || !ownerFieldsMatch(info, state.owner)) return failure('UNSUPPORTED');
       const params = state.params;
       const visibility = statusCode(info.dir_show === undefined ? info.show : info.dir_show);
@@ -1925,23 +2069,19 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
         dirId: state.dirId, mask: 95, dirNewName: params.title === undefined ? info.title : String(params.title).trim(),
         dirNewDesc: params.description === undefined ? info.desc || '' : String(params.description), dirNewPicUrl: info.picurl || '',
         dirNewPicUrl2: info.picurl2, dirNewtaglist: info.vec_tagid.join(','), dirShow: visibility,
-      }, { stage: 'mutation', allowEmpty: true, mutationSchema: 'code-only', guid: state.guid, sessionTag: state.sessionTag }, context, false);
+      }, { stage: 'mutation', allowEmpty: true, mutationSchema: 'code-only', dirId: state.dirId, playlistId: state.playlistId,
+        guid: state.guid, sessionTag: state.sessionTag }, context, false);
     }
     if (state.stage === 'playlist-song-details') {
-      const songs = [];
-      for (let index = 0; index < state.trackIds.length; index++) {
-        const detail = node(data, 'song' + index, context); if (detail.error) return detail;
-        const song = detail.track_info;
-        if (!song || song.mid !== state.trackIds[index] || !(Number(song.id) > 0)) return failure('NOT_FOUND');
-        songs.push({ songType: Number(song.type) || 0, songId: Number(song.id) });
-      }
-      return request('mutation', 'music.musicasset.PlaylistDetailWrite', state.mutation === 'playlist.addTracks' ? 'AddSonglist' : 'DelSonglist', { dirId: state.dirId, v_songInfo: songs }, { stage: 'mutation', allowEmpty: true, mutationSchema: 'code-only', guid: state.guid, sessionTag: state.sessionTag }, context, false);
+      const result = node(data, 'tracks', context);
+      if (result.error) return result;
+      return writeSongs({ ...state, trackIds: state.params.trackIds }, context, result.tracks, state.mutation === 'playlist.addTracks');
     }
     if (state.stage === 'mutation') {
-      const error = confirmedMutation(data, state.mutationSchema);
+      const error = state.dirId ? playlistReceipt(data, state) : collectionReceipt(data, state);
       // A successful QQ child status can carry a newer acknowledgement shape.
       // Confirm the requested state by reading its canonical flag before reporting success.
-      if (error && error.error === 'INVALID_RESPONSE' && operation === 'track.like' && mid(state.verifyTrackId)) {
+      if (error?.error === 'INVALID_RESPONSE' && data.retCode === undefined && operation === 'track.like' && mid(state.verifyTrackId)) {
         return request('liked', 'music.musicasset.SongFavRead', 'IsSongFanByMid', { v_songMid: [state.verifyTrackId] },
           { stage: 'like-verified', trackId: state.verifyTrackId, expectedLiked: state.expectedLiked,
             guid: state.guid, sessionTag: state.sessionTag }, context, false);
