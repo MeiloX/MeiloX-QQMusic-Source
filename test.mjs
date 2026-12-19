@@ -1760,6 +1760,27 @@ function appLoginFixture(request, state) {
 function completeApp(client, start, effect = { ok: true, result: approvedQr }) {
   return loginCall(client, 'appQrLogin', { $continuation: { state: start.continuation, token: 'host-owned-token', effect } });
 }
+for (const nick of ['\u00a0'.repeat(3), '\u3000', '\u200b', '\u202f', '\u200d', '  小明  ']) {
+  const withNick = { ...profile, data: { ...profile.data, creator: { ...profile.data.creator, nick } } };
+  const mobile = create({}, null, 2, (request, state) =>
+    state.stage === 'app-login-profile' ? withNick : appLoginFixture(request, state));
+  const signedIn = completeApp(mobile, loginCall(mobile, 'appQrLogin'));
+  assert.equal(signedIn.authenticated, true);
+  assert.equal(signedIn.displayName, nick);
+  assert.deepEqual(JSON.parse(mobile.storageSnapshot().appSession), issuedSession);
+  const library = create(session, null, 2, (request, state) =>
+    ['account', 'liked-profile', 'import-cookie-profile'].includes(state.stage) ? withNick : privateResponse(request, state));
+  assert.equal(library.call('account.get', {}).displayName, nick);
+  assert.equal(library.call('library.likedTracks', { offset: 0, limit: 30, metadataOnly: true, metadataLimit: 1 }).playlistId, '99887766');
+  assert.equal(loginCall(library, 'importCookie', { cookie: session.cookie }).authenticated, true);
+}
+for (const nick of ['', '   ', '\t\n\v\f\r ', null]) {
+  const mobile = create({}, null, 2, (request, state) => state.stage === 'app-login-profile' ?
+    { ...profile, data: { ...profile.data, creator: { ...profile.data.creator, nick } } } : appLoginFixture(request, state));
+  assert.deepEqual(completeApp(mobile, loginCall(mobile, 'appQrLogin')), { error: 'INVALID_RESPONSE' });
+  assert.deepEqual(mobile.storageSnapshot(), {});
+}
+
 const manualConfig = { ...session };
 const appLogin = create(manualConfig, null, 2, appLoginFixture);
 assert.deepEqual(loginCall(appLogin, 'sessionState'), { authenticated: true, kind: 'web' });
@@ -2080,6 +2101,19 @@ for (const invalid of [{}, { rank: {} }, { rank: [{ track: null, listenCnt: 1 }]
   assert.deepEqual(invoke(create(), 'social', 'likeComment', { ...song, commentId: comment.CmId, liked: true }), { error: 'AUTH_REQUIRED' });
   const self = create(session, null, 2, (_req, state) => state.stage === 'social-membership' ? { code: 500 } : profile);
   assert.equal(invoke(self, 'account', 'accountProfile').id, ownerId);
+  for (const nick of ['\u00a0'.repeat(3), '\u3000', '\u200b', ' User ', '', ' \t']) {
+    const user = create(session, null, 2, (_req, state) => state.stage === 'social-membership' ? { code: 500 } :
+      { ...profile, data: { ...profile.data, creator: { ...profile.data.creator, nick } } });
+    const home = invoke(user, 'account', 'accountProfile');
+    const detail = invoke(user, 'account', 'accountDetail', { userId: ownerId });
+    if (nick === '' || nick === ' \t') {
+      assert.equal(home.error, 'INVALID_RESPONSE');
+      assert.equal(detail.error, 'INVALID_RESPONSE');
+    } else {
+      assert.equal(home.nickname, nick);
+      assert.equal(detail.profile.nickname, nick);
+    }
+  }
   assert.equal(invoke(self, 'account', 'accountDetail', { userId: ownerId }).profile.id, ownerId);
   assert.deepEqual(invoke(self, 'account', 'accountDetail', { userId: 'enc:other' }), { error: 'INVALID_RESPONSE' });
   const listProfile = { ...profile, data: { ...profile.data, mymusic: [{ type: 1, id: '99887766', picurl: '//p.qpic.cn/from-profile' }] } };

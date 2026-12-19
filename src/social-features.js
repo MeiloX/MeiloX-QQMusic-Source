@@ -26,7 +26,7 @@ function messageUuid(context) {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
 }
 
-export function createSocialFeatures({ request, requestAndroid, detail, profile, profileOwner, cgi, requireAuth, sessionTag, account,
+export function createSocialFeatures({ request, requestAndroid, detail, profile, profileOwner, validNickname, cgi, requireAuth, sessionTag, account,
     appCredential, collection, mid, positiveId, text, image, playlist, profileFavorite, membershipBadge, relationRequest, node, artist }) {
   function rpc(module, method, param, state, context, android = false) {
     const auth = android && appCredential(context);
@@ -316,7 +316,7 @@ export function createSocialFeatures({ request, requestAndroid, detail, profile,
     if (action === 'accountProfile' || action === 'accountDetail') {
       const self = action === 'accountProfile', creator = data.creator;
       const owner = self ? profileOwner(data, context, state)?.encryptedUin : encryptedId(args.userId);
-      if (!owner || creator?.encrypt_uin !== owner || typeof creator.nick !== 'string' || !creator.nick.trim()) return invalid();
+      if (!owner || creator?.encrypt_uin !== owner || !validNickname(creator.nick)) return invalid();
       const info = { id: enc(owner), nickname: text(creator.nick), avatarUrl: image(creator.headpic) };
       const counts = { follows: creator.nums?.follownum, followers: creator.nums?.fansnum, playlistCount: data.mydiss?.num };
       for (const [key, value] of Object.entries(counts)) if (nonnegative(value)) info[key] = value;
