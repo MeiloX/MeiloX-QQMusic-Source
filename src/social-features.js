@@ -120,7 +120,7 @@ export function createSocialFeatures({ request, requestAndroid, detail, profile,
     for (const row of data.List || []) {
       const singer = singers ? artist(row) : null;
       const id = singers ? singer && 'artist:' + singer.artistId : enc(row?.EncUin);
-      if (!id || typeof row.Name !== 'string' || !row.Name.trim()) return invalid();
+      if (!id || !validNickname(row.Name)) return invalid();
       const user = { id, nickname: text(row.Name), avatarUrl: singer?.artworkUrl || image(row.AvatarUrl), signature: text(row.Desc) };
       if (singer) user.artistId = singer.artistId;
       users.push(user);
@@ -203,7 +203,7 @@ export function createSocialFeatures({ request, requestAndroid, detail, profile,
     for (const row of rows) {
       consumed++;
       const user = enc(row?.EncryptUin);
-      if (!user || !token(row.CmId) || seen.has(row.CmId) || typeof row.Nick !== 'string' || !row.Nick.trim() || typeof row.Content !== 'string') continue;
+      if (!user || !token(row.CmId) || seen.has(row.CmId) || !validNickname(row.Nick) || typeof row.Content !== 'string') continue;
       seen.add(row.CmId);
       comments.push({ commentId: row.CmId, content: text(row.Content), time: millis(row.PubTime), liked: row.IsPraised === 1,
         likedCount: nonnegative(row.PraiseNum) ? row.PraiseNum : 0, replyCount: nonnegative(row.ReplyCnt) ? row.ReplyCnt : 0,
@@ -221,7 +221,7 @@ export function createSocialFeatures({ request, requestAndroid, detail, profile,
   }
 
   function contact(id, nick, avatar) {
-    return enc(id) && typeof nick === 'string' && nick.trim() ? { id: enc(id), nickname: text(nick), avatarUrl: image(avatar) } : null;
+    return enc(id) && validNickname(nick) ? { id: enc(id), nickname: text(nick), avatarUrl: image(avatar) } : null;
   }
 
   function messageText(message) {

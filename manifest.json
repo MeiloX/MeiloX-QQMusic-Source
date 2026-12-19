@@ -3,7 +3,7 @@
   "providerId": "qqmusic",
   "name": "QQ 音乐",
   "author": "MeiloX contributors",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "apiVersion": 2,
   "entry": "index.js",
   "capabilities": [

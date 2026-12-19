@@ -239,7 +239,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
   }
   function validNickname(value) {
     // QQ allows nicknames made entirely of Unicode spaces.
-    return typeof value === 'string' && /[^\x09-\x0d\x20]/.test(value);
+    return typeof value === 'string' && !value.includes('\u0000') && /[^\x09-\x0d\x20]/.test(value);
   }
   function profileOwner(data, context, state) {
     const creator = data.creator;
@@ -1440,7 +1440,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       const data = readResponse(response, state.key, candidate, false, state.ag1);
       if (data.error) return data;
       const owner = profileOwner(data, candidate, state);
-      if (!owner || !validNickname(data.creator.nick)) return failure('INVALID_RESPONSE');
+      if (!owner || !validNickname(data.creator?.nick)) return failure('INVALID_RESPONSE');
       return finish({ authenticated: true, accountId: 'enc:' + owner.encryptedUin }, { protocolStorage: candidate.storage, guid: state.guid });
     }
     if (state.stage === 'app-login-profile') {
@@ -1449,7 +1449,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
       const data = readResponse(response, state.key, candidate, false, state.ag1);
       if (data.error) return data;
       const owner = profileOwner(data, candidate, state);
-      if (!owner || !validNickname(data.creator.nick)) return failure('INVALID_RESPONSE');
+      if (!owner || !validNickname(data.creator?.nick)) return failure('INVALID_RESPONSE');
       state.protocolStorage = Object.assign(protocolStorage(context), state.protocolStorage, {
         appSession: JSON.stringify(state.appCredential), cookie: '', manualCookieTag: manualCookieTag(context)
       });
@@ -1890,7 +1890,7 @@ import { cloudPage, cloudPageSize, featurePage, podcastFromAlbum, podcastProgram
     }
     if (state.stage === 'account' || state.stage === 'liked-profile') {
       const owner = profileOwner(data, context, state);
-      if (!owner || !validNickname(data.creator.nick)) return failure('INVALID_RESPONSE');
+      if (!owner || !validNickname(data.creator?.nick)) return failure('INVALID_RESPONSE');
       if (state.stage === 'account') {
         const profile = { accountId: 'enc:' + owner.encryptedUin, displayName: text(data.creator.nick), avatarUrl: image(data.creator.headpic) };
         const membership = request('membership', 'userInfo.VipQueryServer', 'SRFVipQuery_V2', { uin_list: [owner.uin] },

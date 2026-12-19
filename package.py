@@ -13,6 +13,8 @@ with ZipFile(target, "w", compression=ZIP_DEFLATED) as package:
         if (root / name).stat().st_size > limit:
             raise ValueError("Package text exceeds the source SDK limit")
         info = ZipInfo(name, (2026, 11, 6, 0, 0, 0))
+        info.create_system = 3
         info.compress_type = ZIP_DEFLATED
+        info.external_attr = 0o100644 << 16
         package.writestr(info, (root / name).read_bytes())
 print(target)
